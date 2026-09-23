@@ -1,0 +1,22 @@
+fastapi>=0.115
+uvicorn[standard]>=0.30
+pillow>=10.4
+numpy>=1.26
+opencv-python-headless>=4.10
+pypdfium2>=4.30
+python-multipart>=0.0.9
+python-docx>=1.1
+
+# Eruku engine. Local GPU path needs transformers + diffusers + a CUDA build of
+# torch (installed separately -- see README). gradio_client is only used by the
+# hosted-Space fallback.
+# transformers MUST stay on 4.x. Eruku replaces T5s lm_head with nn.Identity,
+# and 5.x tied-weight finalisation then calls get_parameter("lm_head.weight")
+# on it -> AttributeError: Identity has no attribute `weight`. The model own
+# config declares transformers_version 4.40.0.
+transformers>=4.44,<5
+accelerate>=0.30
+diffusers>=0.27
+einops>=0.7
+safetensors>=0.4
+gradio_client>=1.0

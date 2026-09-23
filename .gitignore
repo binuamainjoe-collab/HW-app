@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.venv/
+data/profiles/
+data/eruku_cache/
+data/_test_out/
+data/_test_profile_id
+
+.env
+*.log

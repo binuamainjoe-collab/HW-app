@@ -1,0 +1,421 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#1a2b6d">
+<title>Handwriting Studio</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns=%27http://www.w3.org/2000/svg%27 viewBox=%270 0 32 32%27%3E%3Ctext y=%2726%27 font-size=%2726%27%3E%E2%9C%92%EF%B8%8F%3C/text%3E%3C/svg%3E">
+<link rel="stylesheet" href="/static/vendor/katex/katex.min.css">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+
+<header class="topbar">
+  <div class="brand"><span class="dot"></span> Handwriting&nbsp;Studio</div>
+  <div class="active-profile">
+    <select id="profileSelect" aria-label="Active profile"></select>
+  </div>
+</header>
+
+<nav class="tabs" id="tabs">
+  <button data-view="profiles" class="active">Profiles</button>
+  <button data-view="eruku">Eruku</button>
+  <button data-view="math">Math</button>
+  <button data-view="generate">Generate</button>
+</nav>
+
+<main>
+  <!-- ------------------------------------------------------- PROFILES -->
+  <section id="view-profiles" class="view active">
+    <div class="card">
+      <h2>New handwriting profile</h2>
+      <p class="muted">A profile holds the handwriting samples Eruku copies from.</p>
+      <div class="row">
+        <input id="newProfileName" type="text" placeholder="e.g. My everyday hand" maxlength="60">
+        <button id="createProfile" class="primary">Create</button>
+      </div>
+    </div>
+    <div class="card">
+      <h2>Your profiles</h2>
+      <p class="muted small">Tap a profile to open its style images and whiteboard.</p>
+      <div id="profileList" class="profile-list"><p class="muted">Loading…</p></div>
+    </div>
+
+    <!-- Profile detail: the images Eruku will copy, and a board to add more. -->
+    <div id="profilePanel" class="sv hidden" role="dialog" aria-modal="true">
+      <div class="sv-panel">
+        <div class="sv-head">
+          <b id="ppName">Profile</b>
+          <button id="ppClose">Close</button>
+        </div>
+        <div class="subtabs" id="ppTabs">
+          <button data-pp="images" class="active">Style images</button>
+          <button data-pp="board">Whiteboard</button>
+        </div>
+
+        <div id="pp-images" class="pp-view active">
+          <p class="muted small">Every image that passes the Eruku check is saved here and
+            can be reused. The <b>best scoring</b> one is used when you generate.</p>
+          <div class="row wrap">
+            <label class="btn primary">
+              Upload a handwriting photo
+              <input id="ppUpload" type="file" accept="image/*,application/pdf" hidden>
+            </label>
+            <label class="btn mobile-only">
+              Take a photo
+              <input id="ppCamera" type="file" accept="image/*" capture="environment" hidden>
+            </label>
+          </div>
+          <div id="ppMsg" class="msg"></div>
+          <div id="ppImageList" class="style-list"></div>
+        </div>
+
+        <div id="pp-board" class="pp-view">
+          <p class="muted small">Write a few lines the way you normally would. The pen is
+            preset to the thickness Eruku needs, and on submit the lines are joined
+            end&#8209;to&#8209;end into one long sample — nothing you write is discarded.</p>
+          <div class="board-wrap">
+            <canvas id="board"></canvas>
+          </div>
+          <div class="row wrap actions">
+            <button id="boardUndo">Undo</button>
+            <button id="boardClear">Clear</button>
+            <button id="boardSubmit" class="primary">Submit to profile</button>
+          </div>
+          <div id="boardMsg" class="msg"></div>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ----------------------------------------------------------- MATH -->
+  <section id="view-math" class="view">
+    <div class="card">
+      <h2>Maths checker</h2>
+      <p class="muted">Paste an answer straight out of a chat bot. Every equation is
+        parsed and drawn here <b>before</b> you generate a page, so a wrong formula is
+        never written out silently. A missing letter in prose is obvious; a dropped
+        minus sign in an eigenvalue problem is not.</p>
+      <textarea id="mathIn" rows="7" placeholder="Paste text containing $...$, $$ ... $$, or a bmatrix environment"></textarea>
+      <div class="row wrap actions">
+        <button id="mathCheck" class="primary">Check the maths</button>
+        <button id="mathSheet">Preview the sheet</button>
+        <button id="mathToGen">Send to Generate</button>
+        <button id="mathSymbols">What is supported?</button>
+      </div>
+      <div id="mathInMsg" class="msg"></div>
+      <div id="mathOut" class="an hidden">
+        <div class="an-head">
+          <span id="mathInVerdict" class="an-badge"></span>
+          <span id="mathInSummary"></span>
+        </div>
+        <div id="mathInProblems" class="an-findings"></div>
+        <div id="mathInPreviews" class="math-previews"></div>
+      </div>
+      <div id="symbolSheet" class="hidden"></div>
+    </div>
+
+    <!-- The page itself, which is the only question that matters once the
+         individual symbols check out. -->
+    <div class="card" id="mathSheetCard">
+      <h2>The sheet</h2>
+      <p class="muted">Every equation written out on one page, in the order you
+        pasted them, sitting on the paper's own rules.</p>
+      <div class="row wrap ctrl">
+        <label for="mathPaper">Paper</label>
+        <select id="mathPaper">
+          <option value="notebook">Notebook (dark, tablet style)</option>
+          <option value="grid5">Squared (5&nbsp;mm)</option>
+          <option value="college">College ruled (7.1&nbsp;mm)</option>
+          <option value="wide">Wide ruled (8.7&nbsp;mm)</option>
+          <option value="plain">Plain white</option>
+          <option value="cream">Cream</option>
+          <option value="blackboard">Blackboard</option>
+          <option value="transparent">Transparent</option>
+        </select>
+        <label for="mathSize">Size <output id="mathSizeOut">46</output></label>
+        <input id="mathSize" type="range" min="24" max="90" step="2" value="46">
+        <label for="mathFont">Hand</label>
+        <select id="mathFont">
+          <option value="segoe_print">Segoe Print (printed hand)</option>
+          <option value="segoe_script">Segoe Script (joined)</option>
+          <option value="comic">Comic Sans</option>
+          <option value="gabriola">Gabriola (calligraphic)</option>
+          <option value="ink_free">Ink Free (no radical/sum)</option>
+          <option value="">None — maths font only</option>
+        </select>
+        <label class="check"><input id="mathHand" type="checkbox"> Use my captured glyphs first</label>
+      </div>
+      <div id="mathSheetMsg" class="msg"></div>
+      <div id="mathSheetOut" class="sheet-pages"></div>
+    </div>
+  </section>
+
+  <!-- ---------------------------------------------------------- ERUKU -->
+  <section id="view-eruku" class="view">
+    <div class="card">
+      <h2>Eruku engine</h2>
+      <p class="muted">
+        <a href="https://huggingface.co/blowing-up-groundhogs/eruku" target="_blank" rel="noopener">Eruku</a>
+        (WACV 2026) generates text in the style of a handwriting photo, and is this
+        app's <b>default engine</b>. Add one style reference below and you can generate
+        straight away — no need to capture letters one by one.
+        <br><br>
+        <span id="erukuHint"></span>
+        Style images live on the profile: open a profile to see them, add more, or
+        write new ones on the whiteboard.
+      </p>
+      <div id="erukuStatus" class="stats"></div>
+    </div>
+
+    <div class="card">
+      <h2>Style references</h2>
+      <p class="muted"><b>Start here.</b> Eruku copies the style from <b>one line</b> of
+        handwriting — write a sentence on paper, photograph it, and upload it below.
+        A longer line gives the model more style to work from.</p>
+      <div class="row wrap">
+        <label class="btn">
+          Upload handwriting photo
+          <input id="styleFile" type="file" accept="image/*,application/pdf" hidden>
+        </label>
+        <label class="btn mobile-only">
+          Take a photo
+          <input id="styleCamera" type="file" accept="image/*" capture="environment" hidden>
+        </label>
+      </div>
+      <div id="styleMsg" class="msg"></div>
+      <div id="styleList" class="style-list"></div>
+    </div>
+
+    <div class="card">
+      <h2>Style analyser <span class="tag">dev</span></h2>
+      <p class="muted">Runs an image through every check Eruku actually depends on, before
+        spending a render on it. Thresholds are calibrated against measured samples —
+        a reference that fails <b>ink coverage</b> or <b>stroke thickness</b> is the one
+        that comes back blank.</p>
+      <div class="row wrap">
+        <label class="btn">
+          Analyse an image
+          <input id="anFile" type="file" accept="image/*,application/pdf" hidden>
+        </label>
+        <button id="anStored">Analyse the saved reference</button>
+        <button id="anFix" class="primary">Auto-fix the saved reference</button>
+      </div>
+      <div class="row wrap fixopts">
+        <label class="check" title="Framing and tone never touch a stroke. Thickening does.">
+          <input id="anWeight" type="checkbox"> Allow stroke thickening (changes the writing)
+        </label>
+        <label class="check" title="Spends one render (~8s) to find out for real instead of trusting the metrics.">
+          <input id="anVerify" type="checkbox" checked> Verify with a test render
+        </label>
+      </div>
+      <div id="anMsg" class="msg"></div>
+      <div id="anOut" class="an hidden">
+        <div class="an-head">
+          <span id="anVerdict" class="an-badge"></span>
+          <span id="anSummary"></span>
+        </div>
+        <div class="an-strip"><span class="muted small">Strip sent to Eruku:</span>
+          <img id="anStrip" alt="prepared style strip"></div>
+        <table class="an-table">
+          <thead><tr><th>Check</th><th>As uploaded</th><th>After fixes</th><th>Needs</th><th></th></tr></thead>
+          <tbody id="anRows"></tbody>
+        </table>
+        <ul id="anFindings" class="an-findings"></ul>
+      </div>
+    </div>
+
+    <!-- Full view of an upload, with every detected line offered as a choice. -->
+    <div id="styleViewer" class="sv hidden" role="dialog" aria-modal="true" aria-label="Style reference">
+      <div class="sv-panel">
+        <div class="sv-head">
+          <b id="svTitle">Uploaded image</b>
+          <button id="svClose" aria-label="Close">Close</button>
+        </div>
+        <p class="muted small" id="svHint"></p>
+        <div class="sv-current">
+          <span class="muted small">Style Eruku will copy:</span>
+          <img id="svStrip" alt="chosen line">
+        </div>
+        <div class="sv-imgwrap">
+          <img id="svImg" alt="the image you uploaded">
+          <div id="svBoxes"></div>
+        </div>
+        <div id="svLines" class="row wrap"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- ------------------------------------------------------- GENERATE -->
+  <section id="view-generate" class="view">
+    <div class="gen-layout">
+      <div class="card">
+        <h2>Your text</h2>
+        <textarea id="genText" rows="7" placeholder="Type or paste anything…">The quick brown fox jumps over the lazy dog.</textarea>
+        <div class="row wrap actions">
+          <label class="btn">
+            Import a document
+            <input id="importFile" type="file" accept=".txt,.md,.markdown,.csv,.docx,.pdf" hidden>
+          </label>
+          <span id="importMsg" class="muted small"></span>
+        </div>
+        <div class="row wrap actions">
+          <button id="btnGenerate" class="primary">Generate</button>
+          <button id="btnShuffle">Shuffle variation</button>
+          <button id="btnPng">Download PNG</button>
+          <button id="btnPdf">Download PDF</button>
+        </div>
+        <div id="genMsg" class="msg"></div>
+
+        <!-- Equations are checked BEFORE anything is drawn: a wrong formula
+             must never be produced silently. -->
+        <div id="mathPanel" class="an hidden">
+          <div class="an-head">
+            <span id="mathVerdict" class="an-badge"></span>
+            <span id="mathSummary"></span>
+          </div>
+          <div id="mathProblems" class="an-findings"></div>
+          <div id="mathPreviews" class="math-previews"></div>
+        </div>
+
+        <!-- Live view of what Eruku is doing, driven by real progress polling. -->
+        <div id="erukuAnim" class="ea hidden" aria-live="polite">
+          <div class="ea-head">
+            <span class="ea-title">Eruku is writing</span>
+            <span class="ea-right">
+              <span class="ea-count" id="eaCount"></span>
+              <button id="eaStop" class="danger small">Stop</button>
+            </span>
+          </div>
+          <svg class="ea-svg" viewBox="0 0 620 176" role="img" aria-label="How Eruku generates handwriting">
+            <!-- inputs -->
+            <g class="ea-node" id="ea-style">
+              <rect x="6" y="14" width="118" height="42" rx="8"/>
+              <text x="65" y="32">your handwriting</text>
+              <text x="65" y="47" class="ea-sub">style image</text>
+            </g>
+            <g class="ea-node" id="ea-text">
+              <rect x="6" y="112" width="118" height="42" rx="8"/>
+              <text x="65" y="130">your text</text>
+              <text x="65" y="145" class="ea-sub">byT5 tokens</text>
+            </g>
+
+            <path class="ea-wire" d="M124 35 H176"/>
+            <path class="ea-wire" d="M124 133 H176"/>
+
+            <!-- encoder -->
+            <g class="ea-node" id="ea-enc">
+              <rect x="176" y="14" width="96" height="42" rx="8"/>
+              <text x="224" y="32">VAE</text>
+              <text x="224" y="47" class="ea-sub">encoder</text>
+            </g>
+
+            <path class="ea-wire" d="M272 35 H320 Q332 35 332 52 V72"/>
+            <path class="ea-wire" d="M176 133 H320 Q332 133 332 116 V96"/>
+
+            <!-- decoder: emits one latent slice at a time -->
+            <g class="ea-node ea-core" id="ea-t5">
+              <rect x="252" y="72" width="160" height="34" rx="8"/>
+              <text x="332" y="93">T5 decoder</text>
+            </g>
+            <g id="ea-slices">
+              <rect class="ea-slice" x="428" y="74" width="9" height="30" rx="2"/>
+              <rect class="ea-slice" x="440" y="74" width="9" height="30" rx="2"/>
+              <rect class="ea-slice" x="452" y="74" width="9" height="30" rx="2"/>
+              <rect class="ea-slice" x="464" y="74" width="9" height="30" rx="2"/>
+              <rect class="ea-slice" x="476" y="74" width="9" height="30" rx="2"/>
+              <rect class="ea-slice" x="488" y="74" width="9" height="30" rx="2"/>
+            </g>
+            <text class="ea-sub ea-free" x="462" y="122">latent slices, one at a time</text>
+            <g class="ea-node ea-eog" id="ea-eog">
+              <rect x="504" y="76" width="34" height="26" rx="6"/>
+              <text x="521" y="93">EOG</text>
+            </g>
+
+            <path class="ea-wire" d="M538 89 H566 Q578 89 578 72 V56"/>
+            <g class="ea-node" id="ea-dec">
+              <rect x="500" y="14" width="114" height="42" rx="8"/>
+              <text x="557" y="32">VAE</text>
+              <text x="557" y="47" class="ea-sub">decoder → image</text>
+            </g>
+          </svg>
+          <div class="ea-caption" id="eaCaption"></div>
+          <div class="ea-bar"><div class="ea-fill" id="eaFill"></div></div>
+        </div>
+      </div>
+
+      <div class="card controls">
+        <h2>Style</h2>
+        <div class="ctrl row">
+          <label for="cEngine">Engine</label>
+          <select id="cEngine">
+            <option value="eruku" selected>Eruku — natural handwriting (default)</option>
+            <option value="glyph">Glyph engine — your captured letters</option>
+          </select>
+        </div>
+        <div class="ctrl row" id="erukuRow">
+          <label for="cStyleRef">Style</label>
+          <select id="cStyleRef"></select>
+          <label class="check" title="Can occasionally cause the model to echo the style text instead of your text">
+            <input id="cTranscript" type="checkbox"> Use transcription
+          </label>
+        </div>
+        <div class="ctrl"><label for="cSize">Letter size <output id="oSize"></output></label>
+          <input id="cSize" type="range" min="14" max="72" step="1" value="32"></div>
+        <div class="ctrl"><label for="cTrack">Letter spacing <output id="oTrack"></output></label>
+          <input id="cTrack" type="range" min="-0.1" max="0.6" step="0.01" value="0.10"></div>
+        <div class="ctrl"><label for="cWord">Word spacing <output id="oWord"></output></label>
+          <input id="cWord" type="range" min="0.2" max="1.6" step="0.05" value="0.55"></div>
+        <div class="ctrl"><label for="cLine">Line height <output id="oLine"></output></label>
+          <input id="cLine" type="range" min="1.6" max="5" step="0.1" value="2.9"></div>
+        <h3>Human imperfection</h3>
+        <div class="ctrl"><label for="cJb">Baseline wobble <output id="oJb"></output></label>
+          <input id="cJb" type="range" min="0" max="0.3" step="0.01" value="0.05"></div>
+        <div class="ctrl"><label for="cJr">Letter tilt <output id="oJr"></output></label>
+          <input id="cJr" type="range" min="0" max="8" step="0.1" value="1.8"></div>
+        <div class="ctrl"><label for="cJs">Size variation <output id="oJs"></output></label>
+          <input id="cJs" type="range" min="0" max="0.25" step="0.01" value="0.05"></div>
+        <h3>Page</h3>
+        <div class="ctrl row">
+          <label for="cInk">Ink</label><input id="cInk" type="color" value="#1a2b6d">
+          <label for="cPaper">Paper</label>
+          <select id="cPaper">
+            <option value="notebook">Notebook (dark, tablet style)</option>
+            <option value="plain">Plain white</option>
+            <option value="cream">Cream</option>
+            <option value="ruled">Ruled (follows the text size)</option>
+            <option value="college">College ruled (7.1&nbsp;mm)</option>
+            <option value="wide">Wide ruled (8.7&nbsp;mm)</option>
+            <option value="grid5">Squared (5&nbsp;mm)</option>
+            <option value="grid">Grid (follows the text size)</option>
+            <option value="blackboard">Blackboard</option>
+            <option value="transparent">Transparent</option>
+          </select>
+        </div>
+        <div class="ctrl row">
+          <label for="cPage">Size</label>
+          <select id="cPage">
+            <option value="a4">A4</option>
+            <option value="letter">US Letter</option>
+            <option value="a5">A5</option>
+            <option value="auto">Fit to text</option>
+          </select>
+          <label class="check"><input id="cSave" type="checkbox"> Remember these</label>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2>Preview</h2>
+      <div id="genPreview" class="previews"><p class="muted">Press Generate.</p></div>
+    </div>
+  </section>
+</main>
+
+<script src="/static/vendor/katex/katex.min.js"></script>
+<script src="/static/katexglyphs.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

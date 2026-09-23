@@ -1,0 +1,1290 @@
+/* Handwriting Studio front-end. Vanilla JS -- no build step, no npm. */
+"use strict";
+
+/* Must match app/config.py: the canvas and the printed sheet share one
+   geometry so glyphs from either source are interchangeable. */
+const ASC_F = 0.08, MEAN_F = 0.40, BASE_F = 0.78, DESC_F = 0.97;
+const UNIT_F = BASE_F - MEAN_F;
+
+const S = {
+  meta: null,
+  profiles: [],
+  profile: null,     // full active profile
+  charIndex: 0,
+  strokes: [],       // [[{x,y,p}...], ...] normalised 0..1
+  scan: null,
+};
+
+const $ = (id) => document.getElementById(id);
+const el = (tag, cls, txt) => {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (txt != null) n.textContent = txt;
+  return n;
+};
+
+function msg(node, text, kind) {
+  node.textContent = text || "";
+  node.className = "msg" + (kind ? " " + kind : "");
+}
+
+async function api(path, opts = {}) {
+  const o = Object.assign({ headers: {} }, opts);
+  if (o.body && !(o.body instanceof FormData)) {
+    o.headers["Content-Type"] = "application/json";
+    o.body = JSON.stringify(o.body);
+  }
+  const res = await fetch(path, o);
+  const type = res.headers.get("content-type") || "";
+  if (!res.ok) {
+    let detail = res.statusText;
+    if (type.includes("json")) {
+      try { detail = (await res.json()).error || detail; } catch (e) { /* keep statusText */ }
+    }
+    throw new Error(detail);
+  }
+  if (type.includes("json")) return res.json();
+  return res.blob();
+}
+
+/* ----------------------------------------------------------------- tabs */
+$("tabs").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  document.querySelectorAll("#tabs button").forEach((x) => x.classList.toggle("active", x === b));
+  document.querySelectorAll(".view").forEach((v) => v.classList.remove("active"));
+  $("view-" + b.dataset.view).classList.add("active");
+  window.scrollTo(0, 0);
+});
+
+/* ------------------------------------------------------------- profiles */
+async function loadProfiles(selectId) {
+  S.profiles = await api("/api/profiles");
+  const sel = $("profileSelect");
+  sel.innerHTML = "";
+  if (!S.profiles.length) {
+    sel.appendChild(el("option", null, "No profiles yet"));
+  }
+  S.profiles.forEach((p) => {
+    const o = el("option", null, p.name);
+    o.value = p.id;
+    sel.appendChild(o);
+  });
+  const want = selectId || localStorage.getItem("hwProfile");
+  const pick = S.profiles.find((p) => p.id === want) || S.profiles[0];
+  if (pick) { sel.value = pick.id; await setProfile(pick.id); }
+  else { S.profile = null; }
+  renderProfileList();
+}
+
+async function setProfile(pid) {
+  if (!pid) { S.profile = null; return; }
+  const got = await api("/api/profiles/" + encodeURIComponent(pid));
+  // Guard the shape: an empty id would redirect to the LIST endpoint and
+  // quietly install an array as the active profile, after which every later
+  // request goes to /api/profiles/undefined/... with a confusing error.
+  if (!got || typeof got !== "object" || !got.id) {
+    S.profile = null;
+    throw new Error("That profile could not be loaded — it may have been deleted.");
+  }
+  S.profile = got;
+  localStorage.setItem("hwProfile", pid);
+  applySettings(S.profile.settings);
+  renderStyleRefs();
+  syncEngine();
+  renderProfileList();
+}
+
+$("profileSelect").addEventListener("change", (e) => {
+  setProfile(e.target.value).catch((err) => alert(err.message));
+});
+
+function renderProfileList() {
+  const box = $("profileList");
+  box.innerHTML = "";
+  if (!S.profiles.length) {
+    box.appendChild(el("p", "muted", "None yet — create one above."));
+    return;
+  }
+  S.profiles.forEach((p) => {
+    const row = el("div", "profile-row" + (S.profile && p.id === S.profile.id ? " current" : ""));
+    const left = el("div");
+    left.appendChild(el("div", "name", p.name));
+    const nRefs = (p.style_refs || []).length;
+    left.appendChild(el("div", "muted small",
+      nRefs ? `${nRefs} style image${nRefs > 1 ? "s" : ""} — tap to open`
+            : "no style images yet — tap to add one"));
+    row.appendChild(left);
+
+    const acts = el("div", "row");
+    const use = el("button", null, "Use");
+    use.onclick = async () => { $("profileSelect").value = p.id; await setProfile(p.id); };
+    const ren = el("button", null, "Rename");
+    ren.onclick = async () => {
+      const name = prompt("New name", p.name);
+      if (!name) return;
+      await api("/api/profiles/" + p.id, { method: "PATCH", body: { name } });
+      await loadProfiles(p.id);
+    };
+    const del = el("button", "danger", "Delete");
+    del.onclick = async () => {
+      if (!confirm(`Delete "${p.name}" and all its glyphs? This cannot be undone.`)) return;
+      await api("/api/profiles/" + p.id, { method: "DELETE" });
+      localStorage.removeItem("hwProfile");
+      await loadProfiles();
+    };
+    acts.append(use, ren, del);
+    row.appendChild(acts);
+    left.style.cursor = "pointer";
+    left.onclick = async () => {
+      try {
+        ppOpen(await api("/api/profiles/" + p.id));
+      } catch (err) { alert(err.message); }
+    };
+    box.appendChild(row);
+  });
+}
+
+$("createProfile").onclick = async () => {
+  const name = $("newProfileName").value.trim() || "Untitled";
+  const p = await api("/api/profiles", { method: "POST", body: { name } });
+  $("newProfileName").value = "";
+  await loadProfiles(p.id);
+};
+
+
+/* -------------------------------------------------- profile detail panel */
+let PP_PROFILE = null;
+
+function ppOpen(p) {
+  PP_PROFILE = p;
+  $("ppName").textContent = p.name;
+  $("profilePanel").classList.remove("hidden");
+  ppShow("images");
+  ppRenderImages();
+  sizeBoard();
+}
+
+function ppClose() {
+  $("profilePanel").classList.add("hidden");
+  PP_PROFILE = null;
+}
+$("ppClose").onclick = ppClose;
+$("profilePanel").addEventListener("click", (e) => {
+  if (e.target.id === "profilePanel") ppClose();
+});
+
+function ppShow(which) {
+  document.querySelectorAll("#ppTabs button").forEach((b) =>
+    b.classList.toggle("active", b.dataset.pp === which));
+  document.querySelectorAll(".pp-view").forEach((v) =>
+    v.classList.toggle("active", v.id === "pp-" + which));
+  if (which === "board") setTimeout(sizeBoard, 30);
+}
+$("ppTabs").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  if (b) ppShow(b.dataset.pp);
+});
+
+function ppRenderImages() {
+  const box = $("ppImageList");
+  box.innerHTML = "";
+  const refs = (PP_PROFILE && PP_PROFILE.style_refs) || [];
+  if (!refs.length) {
+    box.appendChild(el("p", "muted",
+      "No style images yet. Upload one on the Eruku tab, or use the Whiteboard."));
+    return;
+  }
+  // Generation uses the best-scoring image, so mark which one that is.
+  let best = null;
+  refs.forEach((r) => {
+    const s = (r.info || {}).score || 0;
+    if (!best || s > ((best.info || {}).score || 0)) best = r;
+  });
+  refs.forEach((r) => {
+    const info = r.info || {};
+    const row = el("div", "style-row" + (r === best ? " best" : ""));
+    const img = new Image();
+    img.src = `/api/profiles/${PP_PROFILE.id}/style/${r.id}.png?t=${encodeURIComponent(r.updated || r.added || "")}`;
+    img.alt = r.label;
+    img.style.cursor = r.has_source ? "zoom-in" : "default";
+    img.onclick = () => { S.profile = PP_PROFILE; openStyleViewer(r); };
+    row.appendChild(img);
+
+    const meta = el("div", "meta");
+    meta.appendChild(el("b", null, r.label));
+    const line = el("div", "muted small");
+    line.textContent = (info.from_whiteboard
+      ? `whiteboard, ${info.lines_joined || 1} line(s) joined · `
+      : "") + `score ${info.score != null ? info.score : "—"}`;
+    meta.appendChild(line);
+    if (r === best) meta.appendChild(el("div", "best-tag", "used for generating"));
+    row.appendChild(meta);
+
+    if (info.verdict) {
+      row.appendChild(el("span", "badge " + info.verdict, info.verdict));
+    }
+    const del = el("button", "danger", "Delete");
+    del.onclick = async () => {
+      await api(`/api/profiles/${PP_PROFILE.id}/style/${r.id}`, { method: "DELETE" });
+      PP_PROFILE = await api("/api/profiles/" + PP_PROFILE.id);
+      ppRenderImages();
+      if (S.profile && S.profile.id === PP_PROFILE.id) await refreshProfile();
+    };
+    row.appendChild(del);
+    box.appendChild(row);
+  });
+}
+
+/* ------------------------------------------------------------ whiteboard */
+/* The board is preset for Eruku: ruled lines set the writing size and the pen
+   width is derived from them, so a stroke is never the hairline that renders
+   blank. Lines are joined end-to-end on submit, so writing several is better
+   than cramming one. */
+const board = $("board");
+const bctx = board.getContext("2d");
+const BOARD_LINES = 4;
+let BOARD_STROKES = [];
+let boardDrawing = null;
+
+function boardMetrics() {
+  const lh = board.height / (BOARD_LINES + 1);
+  return { lineHeight: lh, pen: Math.max(3, lh * 0.075) };
+}
+
+function sizeBoard() {
+  const wrap = board.parentElement;
+  const w = wrap.clientWidth || 900;
+  if (!w) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  board.width = Math.round(w * dpr);
+  board.height = Math.round(w * 0.42 * dpr);
+  board.style.height = Math.round(w * 0.42) + "px";
+  drawBoard();
+}
+window.addEventListener("resize", () => { if (PP_PROFILE) sizeBoard(); });
+
+function drawBoard() {
+  const { lineHeight, pen } = boardMetrics();
+  bctx.fillStyle = "#ffffff";
+  bctx.fillRect(0, 0, board.width, board.height);
+  bctx.strokeStyle = "#dbe6f2";
+  bctx.lineWidth = 1;
+  for (let i = 1; i <= BOARD_LINES; i++) {
+    const y = lineHeight * i;
+    bctx.beginPath();
+    bctx.moveTo(board.width * 0.02, y);
+    bctx.lineTo(board.width * 0.98, y);
+    bctx.stroke();
+  }
+  bctx.strokeStyle = "#14203c";
+  bctx.lineWidth = pen;
+  bctx.lineCap = "round";
+  bctx.lineJoin = "round";
+  BOARD_STROKES.forEach((st) => {
+    if (st.length < 2) {
+      if (st.length === 1) {
+        bctx.beginPath();
+        bctx.arc(st[0].x, st[0].y, pen / 2, 0, 6.29);
+        bctx.fillStyle = "#14203c";
+        bctx.fill();
+      }
+      return;
+    }
+    bctx.beginPath();
+    bctx.moveTo(st[0].x, st[0].y);
+    for (let i = 1; i < st.length; i++) bctx.lineTo(st[i].x, st[i].y);
+    bctx.stroke();
+  });
+}
+
+function boardPoint(e) {
+  const r = board.getBoundingClientRect();
+  return {
+    x: (e.clientX - r.left) * (board.width / r.width),
+    y: (e.clientY - r.top) * (board.height / r.height),
+  };
+}
+
+board.addEventListener("pointerdown", (e) => {
+  board.setPointerCapture(e.pointerId);
+  boardDrawing = [boardPoint(e)];
+  BOARD_STROKES.push(boardDrawing);
+  drawBoard();
+});
+board.addEventListener("pointermove", (e) => {
+  if (!boardDrawing) return;
+  boardDrawing.push(boardPoint(e));
+  drawBoard();
+});
+["pointerup", "pointercancel", "pointerleave"].forEach((ev) =>
+  board.addEventListener(ev, () => { boardDrawing = null; }));
+
+$("boardUndo").onclick = () => { BOARD_STROKES.pop(); drawBoard(); };
+$("boardClear").onclick = () => { BOARD_STROKES = []; drawBoard(); msg($("boardMsg"), ""); };
+
+$("boardSubmit").onclick = async () => {
+  if (!PP_PROFILE) return;
+  if (!BOARD_STROKES.length) {
+    msg($("boardMsg"), "Write something on the board first.", "err");
+    return;
+  }
+  // Render the ink WITHOUT the ruled guides, so the rules never become "ink".
+  const out = document.createElement("canvas");
+  out.width = board.width;
+  out.height = board.height;
+  const octx = out.getContext("2d");
+  octx.fillStyle = "#ffffff";
+  octx.fillRect(0, 0, out.width, out.height);
+  const { pen } = boardMetrics();
+  octx.strokeStyle = "#14203c";
+  octx.fillStyle = "#14203c";
+  octx.lineWidth = pen;
+  octx.lineCap = "round";
+  octx.lineJoin = "round";
+  BOARD_STROKES.forEach((st) => {
+    if (st.length === 1) {
+      octx.beginPath();
+      octx.arc(st[0].x, st[0].y, pen / 2, 0, 6.29);
+      octx.fill();
+      return;
+    }
+    octx.beginPath();
+    octx.moveTo(st[0].x, st[0].y);
+    for (let i = 1; i < st.length; i++) octx.lineTo(st[i].x, st[i].y);
+    octx.stroke();
+  });
+
+  msg($("boardMsg"), "Joining the lines and saving…", "busy");
+  try {
+    const r = await api(`/api/profiles/${PP_PROFILE.id}/style/whiteboard`, {
+      method: "POST",
+      body: { png: out.toDataURL("image/png"), label: "Whiteboard " + new Date().toLocaleDateString() },
+    });
+    msg($("boardMsg"),
+        `Saved — ${r.lines_joined} line(s) joined into one ${r.size[0]}x${r.size[1]} sample, score ${r.score}.`,
+        "ok");
+    BOARD_STROKES = [];
+    drawBoard();
+    PP_PROFILE = await api("/api/profiles/" + PP_PROFILE.id);
+    ppRenderImages();
+    ppShow("images");
+    if (S.profile && S.profile.id === PP_PROFILE.id) await refreshProfile();
+  } catch (err) {
+    msg($("boardMsg"), err.message, "err");
+  }
+};
+
+/* ---------------------------------------------------------------- eruku */
+function renderErukuStatus() {
+  const box = $("erukuStatus");
+  if (!box || !S.meta || !S.meta.eruku) return;
+  const e = S.meta.eruku;
+  box.innerHTML = "";
+  const local = e.backend === "local";
+  const tiles = local
+    ? [["Backend", "local GPU", "no token, no quota"],
+       ["GPU", e.gpu || "none detected", e.vram_gb ? e.vram_gb + " GB VRAM" : "torch " + (e.torch || "?")],
+       ["Weights", e.weights_present ? "ready" : "not downloaded", e.weights_present ? "cached locally" : "~3 GB on first use"],
+       ["Max lines", e.max_lines, "per render"]]
+    : [["Backend", "hosted Space", e.space],
+       ["Client", e.installed ? "installed" : "missing", "gradio_client"],
+       ["HF token", e.has_token ? "set" : "not set", e.has_token ? "full quota" : "limited quota"],
+       ["Max lines", e.max_lines, "per render"]];
+  tiles.forEach(([k, v, note]) => {
+    const st = el("div", "stat");
+    st.appendChild(el("b", null, String(v)));
+    st.appendChild(el("span", null, k + (note ? " — " + note : "")));
+    box.appendChild(st);
+  });
+  const hint = $("erukuHint");
+  if (hint) {
+    hint.textContent = local
+      ? "Running on your own GPU. No token, no quota, no internet needed once the weights are cached."
+      : "Using the hosted model on Hugging Face's GPU, which is metered.";
+  }
+  if (e.note) msg($("styleMsg"), e.note, e.ready ? "" : "err");
+}
+
+function renderStyleRefs() {
+  const box = $("styleList");
+  if (!box) return;
+  box.innerHTML = "";
+  const refs = (S.profile && S.profile.style_refs) || [];
+  const sel = $("cStyleRef");
+  if (sel) sel.innerHTML = "";
+  if (!refs.length) {
+    box.appendChild(el("p", "muted", "None yet. Upload a photo of one handwritten line, or build one from letters you have already captured."));
+    if (sel) sel.appendChild(el("option", null, "none"));
+    return;
+  }
+  refs.forEach((r) => {
+    const row = el("div", "style-row");
+    const img = new Image();
+    img.src = `/api/profiles/${S.profile.id}/style/${r.id}.png?t=${encodeURIComponent(r.updated || r.added || "")}`;
+    img.alt = r.label;
+    img.title = "Open the image you uploaded";
+    img.style.cursor = r.has_source ? "zoom-in" : "default";
+    img.onclick = () => openStyleViewer(r);
+    row.appendChild(img);
+    const meta = el("div", "meta");
+    meta.appendChild(el("b", null, r.label));
+    meta.appendChild(el("div", "muted small", r.transcription ? ('"' + r.transcription.slice(0, 60) + '"') : "no transcription"));
+    row.appendChild(meta);
+    const view = el("button", null, "View / change line");
+    view.onclick = () => openStyleViewer(r);
+    row.appendChild(view);
+    const del = el("button", "danger", "Delete");
+    del.onclick = async () => {
+      await api(`/api/profiles/${S.profile.id}/style/${r.id}`, { method: "DELETE" });
+      await refreshProfile();
+    };
+    row.appendChild(del);
+    box.appendChild(row);
+    if (sel) {
+      const o = el("option", null, r.label);
+      o.value = r.id;
+      sel.appendChild(o);
+    }
+  });
+}
+
+async function uploadStyle(file) {
+  if (!S.profile || !S.profile.id) { msg($("styleMsg"), "Select a profile first.", "err"); return; }
+  msg($("styleMsg"), "Preparing style reference…", "busy");
+  try {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("label", file.name.replace(/\.[^.]+$/, "").slice(0, 60));
+    const r = await api(`/api/profiles/${S.profile.id}/style`, { method: "POST", body: fd });
+    const i = r.info || {};
+    const bits = [];
+    if (i.inverted) bits.push("inverted light-on-dark writing");
+    if (i.lines_found > 1) bits.push(`found ${i.lines_found} lines, used the longest writing (line ${i.line_used})`);
+    if (i.skipped_graphics) bits.push(`skipped ${i.skipped_graphics} non-handwriting block(s)`);
+    msg($("styleMsg"),
+        (r.warning ? r.warning + " " : "") +
+        `Added "${r.ref.label}" — ${r.size[0]}x${r.size[1]}px` + (bits.length ? ". " + bits.join("; ") + "." : "."),
+        r.warning ? "err" : "ok");
+    await refreshProfile();
+    try {
+      renderAnalysis(await api(`/api/profiles/${S.profile.id}/style/${r.ref.id}/analysis`));
+    } catch (_) { /* analysis is advisory; never block the upload */ }
+    if (r.warning) openStyleViewer(r.ref);
+    await refreshProfile();
+  } catch (err) {
+    msg($("styleMsg"), err.message, "err");
+  }
+}
+$("styleFile").onchange = (e) => e.target.files[0] && uploadStyle(e.target.files[0]);
+$("styleCamera").onchange = (e) => e.target.files[0] && uploadStyle(e.target.files[0]);
+
+
+
+
+
+
+
+/* ----------------------------------------------------------------- maths */
+let MATH_TIMER = null;
+
+function renderMathReport(r) {
+  const panel = $("mathPanel");
+  if (!r || !r.count) { panel.classList.add("hidden"); return; }
+  panel.classList.remove("hidden");
+  const bad = r.problems.length > 0;
+  const badge = $("mathVerdict");
+  badge.textContent = bad ? "check equations" : "equations ok";
+  badge.className = "an-badge " + (bad ? "warn" : "pass");
+  $("mathSummary").textContent =
+    `${r.count} equation${r.count > 1 ? "s" : ""} found `
+    + `(${r.display_count} display, ${r.inline_count} inline)`
+    + (bad ? " — see below before generating." : ", all understood.");
+
+  const probs = $("mathProblems");
+  probs.innerHTML = "";
+  r.problems.forEach((p) => {
+    const li = el("div", p.kind === "unsupported" ? "warn" : "fail");
+    li.textContent = `${p.where}: ${p.detail}`;
+    probs.appendChild(li);
+  });
+
+  const box = $("mathPreviews");
+  box.innerHTML = "";
+  (r.segments || []).forEach((sg) => {
+    const row = el("div", "math-row");
+    row.appendChild(el("span", "pill", sg.display ? "display" : "inline"));
+    if (sg.preview) {
+      const img = new Image();
+      img.src = sg.preview;
+      img.alt = sg.latex;
+      row.appendChild(img);
+    }
+    row.appendChild(el("code", null, sg.latex));
+    box.appendChild(row);
+  });
+}
+
+async function scanMaths() {
+  const text = $("genText").value || "";
+  // Only bother the server when the text could contain LaTeX at all.
+  if (text.indexOf("$") < 0 && text.indexOf("\\") < 0) {
+    $("mathPanel").classList.add("hidden");
+    return;
+  }
+  try {
+    renderMathReport(await api("/api/math/scan", {
+      method: "POST",
+      body: { text, previews: true, profile: S.profile ? S.profile.id : null },
+    }));
+  } catch (_) { /* the pre-flight must never block typing */ }
+}
+
+$("genText").addEventListener("input", () => {
+  clearTimeout(MATH_TIMER);
+  MATH_TIMER = setTimeout(scanMaths, 500);
+});
+
+/* --------------------------------------------------- document import */
+$("importFile").onchange = async (e) => {
+  const file = e.target.files[0];
+  if (!file) return;
+  $("importMsg").textContent = "Reading " + file.name + "…";
+  try {
+    const fd = new FormData();
+    fd.append("file", file);
+    const r = await api("/api/import", { method: "POST", body: fd });
+    $("genText").value = r.text;
+    scanMaths();
+    $("importMsg").textContent =
+      `${r.words.toLocaleString()} words, ${r.chars.toLocaleString()} characters from ${r.kind}`
+      + (r.truncated ? ` — truncated at the ${r.limit.toLocaleString()} character limit` : "");
+  } catch (err) {
+    $("importMsg").textContent = err.message;
+  }
+};
+
+/* ------------------------------------------------------------- analyser */
+function fmt(id, v) {
+  if (v == null) return "—";
+  if (id === "ink" || id === "coverage") return v.toFixed(3);
+  if (id === "contrast" || id === "source_h") return Math.round(v) + "px";
+  if (id === "aspect") return v.toFixed(1) + ":1";
+  return v.toFixed(1) + "px";
+}
+
+function renderAnalysis(a) {
+  $("anOut").classList.remove("hidden");
+  const badge = $("anVerdict");
+  badge.textContent = a.verdict;
+  badge.className = "an-badge " + a.verdict;
+  $("anSummary").textContent = a.summary;
+  $("anStrip").src = a.strip;
+
+  const rows = $("anRows");
+  rows.innerHTML = "";
+  a.checks.forEach((c) => {
+    const tr = el("tr", c.verdict === "pass" ? "" : c.verdict);
+    const name = el("td");
+    name.appendChild(el("span", "an-dot " + c.verdict));
+    name.appendChild(document.createTextNode(c.label));
+    if (c.basis) {
+      const b = el("span", "an-basis " + c.basis, c.basis === "measured" ? "measured" : "estimate");
+      b.title = c.basis === "measured"
+        ? "Threshold calibrated against real renders that failed on one side and worked on the other."
+        : "No failing sample was observed for this check — the threshold is an informed guess, not a proven boundary.";
+      name.appendChild(b);
+    }
+    tr.appendChild(name);
+    const was = el("td", "num was", fmt(c.id, c.raw));
+    was.title = c.why;
+    tr.appendChild(was);
+    tr.appendChild(el("td", "num", c.corrected ? fmt(c.id, c.value) : "—"));
+    tr.appendChild(el("td", "num", "≥ " + fmt(c.id, c.good)));
+    tr.appendChild(el("td", "an-fix", c.verdict === "pass" ? "" : c.fix));
+    rows.appendChild(tr);
+  });
+
+  const f = $("anFindings");
+  f.innerHTML = "";
+  (a.findings || []).forEach((x) => f.appendChild(el("li", x.kind, x.text)));
+}
+
+function renderFix(f) {
+  $("anOut").classList.remove("hidden");
+  const badge = $("anVerdict");
+  const v = f.verified;
+  const verdict = v ? v.outcome : (f.meets_checklist ? "pass" : "fail");
+  badge.textContent = v ? ("render: " + v.outcome) : (f.meets_checklist ? "meets checklist" : "still failing");
+  badge.className = "an-badge " + ({ clean: "pass", faint: "warn", blank: "fail",
+                                     error: "fail", pass: "pass", fail: "fail" }[verdict] || "");
+  $("anSummary").textContent = f.handwriting_altered
+    ? "Fixed, but stroke weight was changed — the writing is not exactly as you wrote it."
+    : (f.steps.length
+       ? "Fixed using framing and tone only — every stroke is exactly as you wrote it."
+       : "Nothing needed changing.");
+  $("anStrip").src = f.strip;
+
+  const rows = $("anRows");
+  rows.innerHTML = "";
+  [["Ink mass", "ink_mass"], ["Ink darkness", "darkness"], ["Line length", "aspect"],
+   ["Ink spread", "coverage"], ["Stroke thickness", "thickness"]].forEach(([label, k]) => {
+    const tr = el("tr");
+    tr.appendChild(el("td", null, label));
+    tr.appendChild(el("td", "num was", String(f.before[k])));
+    tr.appendChild(el("td", "num", String(f.after[k])));
+    tr.appendChild(el("td", "num", ""));
+    tr.appendChild(el("td", "an-fix", ""));
+    rows.appendChild(tr);
+  });
+
+  const list = $("anFindings");
+  list.innerHTML = "";
+  const ul = el("ul", "fix-steps");
+  f.steps.forEach((st) => {
+    const li = el("li", st.changes_handwriting ? "alters" : "");
+    li.appendChild(el("b", null, st.label));
+    if (st.changes_handwriting) li.appendChild(el("span", "tag", "alters writing"));
+    li.appendChild(el("span", "d", st.detail));
+    li.appendChild(el("span", "m",
+      `ink mass ${st.mass[0]} → ${st.mass[1]} · darkness ${st.darkness[0]} → ${st.darkness[1]} · length ${st.aspect[0]} → ${st.aspect[1]}`));
+    ul.appendChild(li);
+  });
+  list.appendChild(ul);
+  f.remaining.forEach((r) => list.appendChild(el("li", "fail", r.label + " — " + r.reason)));
+  if (v) {
+    const p = el("div", "verdict-line");
+    p.appendChild(document.createTextNode("Test render came back "));
+    p.appendChild(el("b", v.outcome, v.outcome));
+    if (v.outcome !== "error") {
+      p.appendChild(document.createTextNode(
+        ` (ink ${v.ink}, darkest pixel ${v.darkest}, ${v.seconds}s). `
+        + (v.outcome === "clean" ? "This style works."
+           : v.outcome === "faint" ? "Readable but light — a heavier or longer sample would be better."
+           : "This style will not render usably as it is.")));
+    } else {
+      p.appendChild(document.createTextNode(" — " + v.error));
+    }
+    list.appendChild(p);
+  }
+}
+
+$("anFix").onclick = async () => {
+  const refs = (S.profile && S.profile.style_refs) || [];
+  if (!refs.length) { msg($("anMsg"), "No style reference saved yet — upload one first.", "err"); return; }
+  const verify = $("anVerify").checked;
+  msg($("anMsg"), verify ? "Fixing, then spending one render to check it…" : "Fixing…", "busy");
+  try {
+    const f = await api(`/api/profiles/${S.profile.id}/style/${refs[0].id}/autofix`,
+      { method: "POST", body: { allow_weight_change: $("anWeight").checked, verify, apply: true } });
+    renderFix(f);
+    await refreshProfile();
+    msg($("anMsg"), f.applied ? "Saved the repaired reference." : "Preview only.", "ok");
+  } catch (err) {
+    msg($("anMsg"), err.message, "err");
+  }
+};
+
+async function analyseUpload(file) {
+  msg($("anMsg"), "Analysing…", "busy");
+  try {
+    const fd = new FormData();
+    fd.append("file", file);
+    const a = await api("/api/eruku/analyse", { method: "POST", body: fd });
+    renderAnalysis(a);
+    msg($("anMsg"), `Analysed "${file.name}" — nothing was saved.`, a.verdict === "fail" ? "err" : "ok");
+  } catch (err) {
+    msg($("anMsg"), err.message, "err");
+  }
+}
+$("anFile").onchange = (e) => e.target.files[0] && analyseUpload(e.target.files[0]);
+
+$("anStored").onclick = async () => {
+  const refs = (S.profile && S.profile.style_refs) || [];
+  if (!refs.length) { msg($("anMsg"), "No style reference saved yet — upload one first.", "err"); return; }
+  msg($("anMsg"), "Analysing the saved reference…", "busy");
+  try {
+    const a = await api(`/api/profiles/${S.profile.id}/style/${refs[0].id}/analysis`);
+    renderAnalysis(a);
+    msg($("anMsg"), `Analysed "${refs[0].label}".`, a.verdict === "fail" ? "err" : "ok");
+  } catch (err) {
+    msg($("anMsg"), err.message, "err");
+  }
+};
+
+/* ------------------------------------------------ style reference viewer */
+let SV_REF = null;
+
+function svClose() { $("styleViewer").classList.add("hidden"); SV_REF = null; }
+$("svClose").onclick = svClose;
+$("styleViewer").addEventListener("click", (e) => { if (e.target.id === "styleViewer") svClose(); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape") svClose(); });
+
+function svDrawBoxes(info) {
+  const wrap = $("svBoxes"), img = $("svImg");
+  wrap.innerHTML = "";
+  const cands = (info && info.candidates) || [];
+  const nat = (info && info.source_size) || [img.naturalWidth, img.naturalHeight];
+  if (!img.clientWidth || !nat[0]) return;
+  const sx = img.clientWidth / nat[0], sy = img.clientHeight / nat[1];
+  cands.forEach((c) => {
+    const [x0, y0, x1, y1] = c.box;
+    const b = el("div", "sv-box" + (c.looks_like_writing ? "" : " notext")
+                 + ((info.line_used === c.index + 1) ? " chosen" : ""));
+    b.style.left = (x0 * sx) + "px";
+    b.style.top = (y0 * sy) + "px";
+    b.style.width = Math.max(6, (x1 - x0) * sx) + "px";
+    b.style.height = Math.max(6, (y1 - y0) * sy) + "px";
+    b.title = c.looks_like_writing ? "Use this line" : "Not handwriting — probably a picture";
+    b.appendChild(el("span", null, String(c.index + 1)));
+    b.onclick = () => svPick(c.index);
+    wrap.appendChild(b);
+  });
+}
+
+function svRender(ref) {
+  const info = ref.info || {};
+  const pid = S.profile.id;
+  $("svTitle").textContent = ref.label;
+  $("svStrip").src = `/api/profiles/${pid}/style/${ref.id}.png?t=${Date.now()}`;
+  const bits = [];
+  if (info.inverted) bits.push("light writing on dark paper, inverted");
+  if (info.lines_found) bits.push(`${info.lines_found} block(s) detected`);
+  if (info.skipped_graphics) bits.push(`${info.skipped_graphics} looked like pictures, not writing`);
+  $("svHint").textContent = bits.join(" · ") +
+    (info.candidates && info.candidates.length > 1
+      ? " — click a box or a button below to use a different line." : "");
+
+  const rowBox = $("svLines");
+  rowBox.innerHTML = "";
+  ((info.candidates) || []).forEach((c) => {
+    const b = el("button", info.line_used === c.index + 1 ? "primary" : null,
+                 `Line ${c.index + 1}${c.looks_like_writing ? "" : " (picture?)"}`);
+    b.onclick = () => svPick(c.index);
+    rowBox.appendChild(b);
+  });
+
+  const img = $("svImg");
+  img.onload = () => svDrawBoxes(info);
+  img.src = `/api/profiles/${pid}/style/${ref.id}/source.png?t=${Date.now()}`;
+  if (img.complete) svDrawBoxes(info);
+}
+
+async function svPick(index) {
+  if (!SV_REF) return;
+  try {
+    const r = await api(`/api/profiles/${S.profile.id}/style/${SV_REF.id}/line`,
+                        { method: "POST", body: { index } });
+    SV_REF = r.ref;
+    svRender(r.ref);
+    await refreshProfile();
+  } catch (err) {
+    $("svHint").textContent = err.message;
+  }
+}
+
+function openStyleViewer(ref) {
+  if (!ref.has_source) {
+    msg($("styleMsg"), "This reference was saved before originals were kept — re-upload it to view and re-crop.", "err");
+    return;
+  }
+  SV_REF = ref;
+  $("styleViewer").classList.remove("hidden");
+  svRender(ref);
+}
+window.addEventListener("resize", () => { if (SV_REF) svDrawBoxes(SV_REF.info || {}); });
+
+/* --------------------------------------------- eruku live progress animation */
+const EA_STAGES = {
+  load:     { on: ["ea-style", "ea-text"],
+              text: "Loading the model onto your GPU — only happens once per run." },
+  generate: { on: ["ea-style", "ea-text", "ea-enc", "ea-t5"], flowing: true,
+              text: "Reading your handwriting into style latents, then writing one latent slice at a time." },
+  compose:  { on: ["ea-dec", "ea-eog"],
+              text: "EOG reached — decoding the latents into an image and laying out the page." },
+  done:      { on: ["ea-dec"], text: "Finished." },
+  cancelled: { on: [], text: "Stopped. Keeping the lines that finished." },
+};
+let EA_TIMER = null;
+let EA_JOB = null;
+
+function eaSet(stage, p) {
+  const box = $("erukuAnim");
+  const spec = EA_STAGES[stage] || EA_STAGES.generate;
+  ["ea-style","ea-text","ea-enc","ea-t5","ea-dec","ea-eog"].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.classList.toggle("on", spec.on.includes(id));
+  });
+  box.classList.toggle("flowing", !!spec.flowing);
+
+  const total = p.total || 0, done = p.done || 0;
+  $("eaCount").textContent = total
+    ? `line ${Math.min(done + (stage === "generate" ? 1 : 0), total)} of ${total} · ${p.elapsed || 0}s`
+    : `${p.elapsed || 0}s`;
+  $("eaFill").style.width = total ? `${Math.round(100 * done / total)}%` : "8%";
+  // Once Stop is pressed, the poller must not talk over the stopping message.
+  if (box.classList.contains("ea-stopping") && stage !== "cancelled") return;
+  let cap = spec.text;
+  if (stage === "generate" && p.line) cap += ` — “${p.line.slice(0, 46)}”`;
+  if (p.cached) cap = "Reusing a cached line — no GPU work needed.";
+  $("eaCaption").textContent = cap;
+}
+
+function eaStart(job) {
+  const box = $("erukuAnim");
+  EA_JOB = job;
+  box.classList.remove("hidden");
+  box.classList.remove("ea-stopping");
+  $("eaStop").disabled = false;
+  $("eaStop").textContent = "Stop";
+  eaSet("load", {});
+  clearInterval(EA_TIMER);
+  EA_TIMER = setInterval(async () => {
+    try {
+      const p = await api(`/api/eruku/progress/${job}`);
+      if (p && p.stage) eaSet(p.stage, p);
+    } catch (_) { /* polling must never break the render */ }
+  }, 600);
+}
+
+function eaStop() {
+  clearInterval(EA_TIMER);
+  EA_TIMER = null;
+  EA_JOB = null;
+  $("erukuAnim").classList.add("hidden");
+  $("erukuAnim").classList.remove("flowing", "ea-stopping");
+}
+
+/* Stop asks the server to stop after the line currently in flight. That line
+   is one uninterruptible call inside the model, so the button reports the
+   real behaviour instead of pretending it halts instantly. */
+$("eaStop").onclick = async () => {
+  if (!EA_JOB) return;
+  const btn = $("eaStop");
+  btn.disabled = true;
+  btn.textContent = "Stopping…";
+  $("erukuAnim").classList.add("ea-stopping");
+  $("eaCaption").textContent = "Stopping after the line being written finishes — "
+    + "lines already generated will still be shown.";
+  try {
+    await api(`/api/eruku/cancel/${EA_JOB}`, { method: "POST" });
+  } catch (err) {
+    btn.disabled = false;
+    btn.textContent = "Stop";
+    $("eaCaption").textContent = "Could not stop: " + err.message;
+  }
+};
+
+/* ------------------------------------------------------------- generate */
+const CTRLS = {
+  x_height: ["cSize", "oSize", (v) => v + " px"],
+  tracking: ["cTrack", "oTrack", (v) => (+v).toFixed(2)],
+  word_space: ["cWord", "oWord", (v) => (+v).toFixed(2)],
+  line_height: ["cLine", "oLine", (v) => (+v).toFixed(1)],
+  jitter_baseline: ["cJb", "oJb", (v) => (+v).toFixed(2)],
+  jitter_rotation: ["cJr", "oJr", (v) => (+v).toFixed(1) + "°"],
+  jitter_scale: ["cJs", "oJs", (v) => (+v).toFixed(2)],
+};
+
+function syncOutputs() {
+  Object.values(CTRLS).forEach(([inId, outId, fmt]) => {
+    if (outId) $(outId).textContent = fmt($(inId).value);
+  });
+}
+Object.values(CTRLS).forEach(([inId]) => $(inId).addEventListener("input", syncOutputs));
+
+function applySettings(st) {
+  if (!st) return;
+  Object.entries(CTRLS).forEach(([key, [inId]]) => {
+    if (st[key] != null) $(inId).value = st[key];
+  });
+  if (st.ink) $("cInk").value = st.ink;
+  if (st.paper) $("cPaper").value = st.paper;
+  if (st.page) $("cPage").value = st.page;
+  syncOutputs();
+}
+
+function genOpts(format) {
+  const o = { text: $("genText").value, format, save_settings: $("cSave").checked };
+  o.engine = $("cEngine").value;
+  if (o.engine === "eruku") o.job = "j" + Math.random().toString(36).slice(2, 12);
+  if (o.engine === "eruku") {
+    o.style_ref = $("cStyleRef").value || null;
+    o.use_transcription = $("cTranscript").checked;
+  }
+  Object.entries(CTRLS).forEach(([key, [inId]]) => { o[key] = +$(inId).value; });
+  o.ink = $("cInk").value;
+  o.paper = $("cPaper").value;
+  o.page = $("cPage").value;
+  o.width = 1100;
+  o.seed = S.seed == null ? 1 : S.seed;
+  return o;
+}
+
+async function generate() {
+  if (!S.profile) { msg($("genMsg"), "Select a profile first.", "err"); return; }
+  const opts = genOpts("json");
+  if (opts.engine === "eruku") {
+    msg($("genMsg"), "Generating with Eruku…", "busy");
+    eaStart(opts.job);
+  } else {
+    msg($("genMsg"), "Rendering…", "busy");
+  }
+  try {
+    const r = await api(`/api/profiles/${S.profile.id}/render`, { method: "POST", body: opts });
+    const box = $("genPreview");
+    box.innerHTML = "";
+    r.previews.forEach((src) => { const i = new Image(); i.src = src; box.appendChild(i); });
+    let note = `${r.lines} lines, ${r.page_count} page${r.page_count > 1 ? "s" : ""}`;
+    if (r.page_count > r.previews.length) note += ` (showing first ${r.previews.length})`;
+    let bad = false;
+    if (r.engine === "eruku") {
+      note += ` · ${r.seconds}s`;
+      if (r.cached_lines) note += ` (${r.cached_lines} from cache)`;
+      if (r.cancelled) { note += ` · stopped early — showing the ${r.lines} line(s) that finished`; bad = true; }
+      if (r.truncated) { note += ` · truncated to the line limit`; bad = true; }
+      if (r.failed_lines) {
+        const why = (r.reports || []).filter((x) => !x.ok).map((x) =>
+          x.smeared ? "came out as an unreadable smear"
+          : x.px_per_char > 40 ? "ran far past the text"
+          : x.ink < 0.01 ? "came out blank" : "was cut short");
+        note += ` · ${r.failed_lines} line(s) rejected: ${[...new Set(why)].join(", ")}.`
+             + ` Usually the style reference — check the strip on the Eruku tab is one clear line of your handwriting.`;
+        bad = true;
+      }
+    } else {
+      if (r.substituted.length) note += ` · substituted from other case: ${r.substituted.join(" ")}`;
+      if (r.missing.length) { note += ` · not in profile, skipped: ${r.missing.join(" ")}`; bad = true; }
+    }
+    msg($("genMsg"), note, bad ? "err" : "ok");
+  } catch (err) {
+    msg($("genMsg"), err.message, "err");
+  } finally {
+    eaStop();
+  }
+}
+
+function syncEngine() {
+  const eruku = $("cEngine").value === "eruku";
+  $("erukuRow").classList.toggle("hidden", !eruku);
+  const refs = (S.profile && S.profile.style_refs) || [];
+  const engine = $("cEngine").value;
+  if (engine === "eruku" && !refs.length) {
+    msg($("genMsg"), "Eruku needs one photo of your handwriting first — add it on the Eruku tab.", "err");
+
+  }
+}
+$("cEngine").addEventListener("change", syncEngine);
+
+$("btnGenerate").onclick = generate;
+$("btnShuffle").onclick = () => { S.seed = Math.floor(Math.random() * 1e6); generate(); };
+
+async function download(format) {
+  if (!S.profile) { msg($("genMsg"), "Select a profile first.", "err"); return; }
+  msg($("genMsg"), "Preparing " + format.toUpperCase() + "…", "busy");
+  try {
+    const blob = await api(`/api/profiles/${S.profile.id}/render`, { method: "POST", body: genOpts(format) });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "handwriting." + format;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+    msg($("genMsg"), "Downloaded.", "ok");
+  } catch (err) {
+    msg($("genMsg"), err.message, "err");
+  }
+}
+$("btnPng").onclick = () => download("png");
+$("btnPdf").onclick = () => download("pdf");
+
+
+/* ------------------------------------------------------------- math tab */
+/* A dedicated place to paste a chat-bot answer and see exactly how every
+   equation will be drawn, before a page is generated. */
+function renderMathInto(r, ids) {
+  const out = $(ids.out);
+  if (!r || !r.count) {
+    out.classList.add("hidden");
+    msg($(ids.msg), "No equations found — nothing to check.", "");
+    return;
+  }
+  out.classList.remove("hidden");
+  const bad = r.problems.length > 0;
+  const badge = $(ids.verdict);
+  badge.textContent = bad ? "check these" : "all understood";
+  badge.className = "an-badge " + (bad ? "warn" : "pass");
+  $(ids.summary).textContent =
+    `${r.count} equation${r.count > 1 ? "s" : ""} (${r.display_count} display, `
+    + `${r.inline_count} inline)`
+    + (bad ? " — problems listed below." : ", every symbol recognised.");
+
+  const probs = $(ids.problems);
+  probs.innerHTML = "";
+  r.problems.forEach((p) => {
+    const li = el("div", p.kind === "unsupported" ? "warn" : "fail");
+    li.textContent = `${p.where}: ${p.detail}`;
+    probs.appendChild(li);
+  });
+
+  const box = $(ids.previews);
+  box.innerHTML = "";
+  (r.segments || []).forEach((sg) => {
+    const row = el("div", "math-row" + (sg.error ? " bad" : ""));
+    row.appendChild(el("span", "pill", sg.display ? "display" : "inline"));
+    if (sg.preview) {
+      const img = new Image();
+      img.src = sg.preview;
+      img.alt = sg.latex;
+      row.appendChild(img);
+    }
+    row.appendChild(el("code", null, sg.latex));
+    if (sg.error) row.appendChild(el("span", "fail small", sg.error));
+    if (sg.missing) {
+      row.appendChild(el("span", "warn small", `no glyph for: ${sg.missing}`));
+    }
+    if (sg.from_profile) {
+      const t = el("span", "muted small",
+        `${sg.from_profile.length} glyph(s) from your handwriting`);
+      row.appendChild(t);
+    }
+    box.appendChild(row);
+  });
+}
+
+/* KaTeX is the judge of whether the LaTeX is valid, because KaTeX is what
+   lays it out. A separate validator would eventually disagree with the
+   renderer, and the disagreement is exactly the silent-wrong-equation case
+   this tab exists to prevent. */
+function katexCheck(latex, display) {
+  try {
+    katex.renderToString(latex, {
+      displayMode: !!display, throwOnError: true, strict: false,
+    });
+    return { ok: true };
+  } catch (e) {
+    // ParseError messages carry "at position N: ..." and a ▶ marker.
+    const m = /at position (\d+)/.exec(e.message || "");
+    return {
+      ok: false,
+      detail: String(e.message || e).replace(/^KaTeX parse error:\s*/, ""),
+      position: m ? Number(m[1]) : null,
+    };
+  }
+}
+
+/* The equations currently in the box, measured by KaTeX. */
+let MATH_SEGMENTS = [];
+
+async function checkMathTab() {
+  const text = $("mathIn").value || "";
+  if (!text.trim()) {
+    msg($("mathInMsg"), "Paste something first.", "err");
+    return;
+  }
+  msg($("mathInMsg"), "Finding the equations and checking them with KaTeX…", "busy");
+  try {
+    // The server finds maths inside prose; KaTeX judges each piece.
+    const r = await api("/api/math/scan", {
+      method: "POST",
+      body: { text, previews: false, engine: "katex",
+              profile: S.profile ? S.profile.id : null },
+    });
+
+    MATH_SEGMENTS = r.segments || [];
+    MATH_SEGMENTS._text = text;         // so the sheet knows if the box moved on
+    const useHand = $("mathHand").checked;
+    for (const sg of MATH_SEGMENTS) {
+      const v = katexCheck(sg.latex, sg.display);
+      if (!v.ok) {
+        sg.error = v.detail;
+        r.problems.push({
+          kind: "parse_error",
+          where: `${sg.display ? "display" : "inline"} maths at character ${sg.start}`,
+          detail: v.detail,
+        });
+        continue;
+      }
+      sg.layout = extractKatexGlyphs(sg.latex, sg.display);
+      try {
+        const out = await api("/api/math/composite", {
+          method: "POST",
+          body: Object.assign({}, sg.layout, {
+            scale: 0.62,
+            source: useHand && S.profile ? "profile" : "font",
+            hand_font: $("mathFont").value || null,
+            profile: S.profile ? S.profile.id : null,
+          }),
+        });
+        sg.preview = out.image;
+        if (out.missing) sg.missing = out.missing;
+      } catch (e) {
+        sg.error = e.message;
+      }
+    }
+    r.ok = r.problems.length === 0;
+
+    renderMathInto(r, {
+      out: "mathOut", verdict: "mathInVerdict", summary: "mathInSummary",
+      problems: "mathInProblems", previews: "mathInPreviews", msg: "mathInMsg",
+    });
+    if (r.count) {
+      msg($("mathInMsg"),
+          r.problems.length
+            ? "KaTeX rejected the equations listed below — they cannot be drawn until they parse."
+            : "Every equation parses. Preview the sheet to see the page.",
+          r.problems.length ? "err" : "ok");
+    }
+  } catch (err) {
+    msg($("mathInMsg"), err.message, "err");
+  }
+}
+
+/* ------------------------------------------------------------- math sheet */
+async function previewSheet() {
+  const text = $("mathIn").value || "";
+  if (!text.trim()) { msg($("mathSheetMsg"), "Paste something first.", "err"); return; }
+  msg($("mathSheetMsg"), "Laying the page out…", "busy");
+  const box = $("mathSheetOut");
+  try {
+    // Re-check if the text moved on since the last press, so the sheet always
+    // matches what is in the box rather than a stale run.
+    if (!MATH_SEGMENTS.length || MATH_SEGMENTS._text !== text) await checkMathTab();
+    const layouts = MATH_SEGMENTS.filter((s) => s.layout && !s.error)
+                                 .map((s) => s.layout);
+    if (!layouts.length) {
+      box.innerHTML = "";
+      msg($("mathSheetMsg"),
+          "Nothing to draw — no equation parsed cleanly.", "err");
+      return;
+    }
+    const useHand = $("mathHand").checked;
+    const r = await api("/api/math/sheet", {
+      method: "POST",
+      body: {
+        layouts,
+        paper: $("mathPaper").value,
+        em_px: Number($("mathSize").value),
+        source: useHand && S.profile ? "profile" : "font",
+        hand_font: $("mathFont").value || null,
+        profile: S.profile ? S.profile.id : null,
+      },
+    });
+    box.innerHTML = "";
+    r.images.forEach((src, i) => {
+      const fig = el("figure", "sheet-page");
+      const img = new Image();
+      img.src = src;
+      img.alt = `page ${i + 1}`;
+      fig.appendChild(img);
+      if (r.images.length > 1) {
+        fig.appendChild(el("figcaption", "muted small", `page ${i + 1} of ${r.images.length}`));
+      }
+      box.appendChild(fig);
+    });
+    const bits = [`${r.equations} equation${r.equations === 1 ? "" : "s"}`,
+                  `${r.pages} sheet${r.pages === 1 ? "" : "s"}`];
+    if (r.snapped) bits.push("sitting on the rules");
+    if (r.shrunk) bits.push("shrunk to fit one sheet");
+    // The provider falls back to a font without saying so, so spell out how
+    // much of this is actually the writer's own hand.
+    // Say plainly where every character came from: the chain falls through
+    // silently, so otherwise there is no way to tell a captured glyph from a
+    // font one.
+    if (r.sources) {
+      const label = {profile: "your glyphs", math: "maths font"};
+      const parts = Object.entries(r.sources).map(([k, chars]) => {
+        const name = label[k] || (k.startsWith("hand:") ? "handwriting font" : k);
+        return `${[...chars].length} from ${name}`;
+      });
+      if (parts.length) bits.push(parts.join(", "));
+    }
+    if (r.missing) bits.push(`no glyph for: ${r.missing}`);
+    msg($("mathSheetMsg"), bits.join(" · "), r.missing ? "err" : "ok");
+  } catch (err) {
+    msg($("mathSheetMsg"), err.message, "err");
+  }
+}
+
+$("mathSheet").onclick = previewSheet;
+$("mathSize").oninput = () => { $("mathSizeOut").textContent = $("mathSize").value; };
+const reSheet = () => { if ($("mathSheetOut").children.length) previewSheet(); };
+$("mathPaper").onchange = reSheet;
+$("mathFont").onchange = reSheet;
+$("mathHand").onchange = reSheet;
+
+$("mathCheck").onclick = checkMathTab;
+
+$("mathToGen").onclick = () => {
+  const text = $("mathIn").value || "";
+  if (!text.trim()) { msg($("mathInMsg"), "Nothing to send.", "err"); return; }
+  $("genText").value = text;
+  document.querySelector('#tabs button[data-view="generate"]').click();
+  scanMaths();
+};
+
+$("mathSymbols").onclick = async () => {
+  const box = $("symbolSheet");
+  if (!box.classList.contains("hidden")) { box.classList.add("hidden"); return; }
+  box.classList.remove("hidden");
+  if (box.dataset.filled) return;
+  try {
+    const r = await api("/api/math/symbols");
+    box.innerHTML = "";
+    r.groups.forEach((g) => {
+      const card = el("div", "sym-group");
+      card.appendChild(el("h3", null, g.name));
+      const wrap = el("div", "sym-wrap");
+      g.items.forEach((it) => {
+        const chip = el("code", "sym-chip", it);
+        chip.title = "Click to insert";
+        chip.onclick = () => {
+          const t = $("mathIn");
+          t.value += (t.value.endsWith(" ") || !t.value ? "" : " ") + it;
+          t.focus();
+        };
+        wrap.appendChild(chip);
+      });
+      card.appendChild(wrap);
+      box.appendChild(card);
+    });
+    box.dataset.filled = "1";
+  } catch (err) {
+    box.textContent = err.message;
+  }
+};
+
+/* --------------------------------------- uploading from the profile panel */
+async function ppUploadFile(file) {
+  if (!PP_PROFILE) return;
+  msg($("ppMsg"), "Checking the image against the Eruku requirements…", "busy");
+  try {
+    const fd = new FormData();
+    fd.append("file", file);
+    fd.append("label", file.name.replace(/\.[^.]+$/, "").slice(0, 60));
+    const r = await api(`/api/profiles/${PP_PROFILE.id}/style`, { method: "POST", body: fd });
+    msg($("ppMsg"),
+        `Saved "${r.ref.label}" — ${r.verdict}, score ${r.score}.`
+        + (r.warning ? " " + r.warning : ""),
+        r.verdict === "warn" ? "err" : "ok");
+    PP_PROFILE = await api("/api/profiles/" + PP_PROFILE.id);
+    ppRenderImages();
+    if (S.profile && S.profile.id === PP_PROFILE.id) await refreshProfile();
+  } catch (err) {
+    // A failing image is refused by the server, so say why rather than
+    // silently storing something that could only ever render badly.
+    msg($("ppMsg"), err.message, "err");
+  }
+}
+$("ppUpload").onchange = (e) => e.target.files[0] && ppUploadFile(e.target.files[0]);
+$("ppCamera").onchange = (e) => e.target.files[0] && ppUploadFile(e.target.files[0]);
+
+/* ------------------------------------------------------------------ boot */
+(async function boot() {
+  S.meta = await api("/api/meta");
+  syncOutputs();
+  renderErukuStatus();
+  await loadProfiles();
+})().catch((e) => alert("Could not start: " + e.message));

@@ -1,0 +1,365 @@
+"""Offline tests for the Eruku engine.
+
+    python tests/test_eruku.py
+
+Deliberately makes NO network calls: ZeroGPU quota is scarce, so everything
+except the single remote request is verified here. The degenerate-output
+detector is checked against the two real fixtures captured from the live Space
+-- one healthy render and one that echoed the style text and faded out.
+"""
+import shutil
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+import numpy as np
+from PIL import Image, ImageDraw, ImageFilter, ImageFont
+
+from app import config, eruku, profiles
+
+FAILS = []
+OUT = config.DATA_DIR / "_test_out"
+
+
+def check(label, cond, detail=""):
+    print("  [%s] %s%s" % ("PASS" if cond else "FAIL", label, ("  -- " + detail) if detail else ""))
+    if not cond:
+        FAILS.append(label)
+
+
+def fake_strip(width, height=64, ink_to=1.0, text_len=40):
+    """A synthetic Eruku-style output strip with ink covering `ink_to` of it."""
+    img = Image.new("RGB", (width, height), "white")
+    d = ImageDraw.Draw(img)
+    for x in range(0, int(width * ink_to), 14):
+        d.line([(x, 18), (x + 7, 46)], fill=(30, 30, 40), width=3)
+    return img
+
+
+def main():
+    print("\n1. Style preparation")
+    tall = Image.new("RGB", (1200, 300), "white")
+    d = ImageDraw.Draw(tall)
+    d.text((40, 210), "a line of handwriting", fill=(20, 20, 60),
+           font=ImageFont.truetype("C:/Windows/Fonts/ariali.ttf", 110), anchor="ls")
+    prepared = eruku.prepare_style(tall)
+    check("normalised to the model's 64px line height", prepared.height == eruku.STRIP_H,
+          "%dx%d" % prepared.size)
+    check("aspect kept, blank margins cropped", 200 < prepared.width < 2400,
+          "width %d" % prepared.width)
+    wide = Image.new("RGB", (20000, 300), "white")
+    ImageDraw.Draw(wide).line([(0, 150), (20000, 150)], fill=(0, 0, 0), width=8)
+    check("absurdly wide input is capped", eruku.prepare_style(wide).width <= 2400,
+          "width %d" % eruku.prepare_style(wide).width)
+
+    print("\n1b. Real-world uploads (dark theme, whole pages)")
+    # White ink on dark paper, several lines, ruled -- a phone note screenshot.
+    dark = Image.new("RGB", (1330, 1600), (34, 34, 36))
+    dd = ImageDraw.Draw(dark)
+    for y in range(150, 1600, 62):
+        dd.line([(0, y), (1330, y)], fill=(60, 60, 62), width=1)
+    sc = ImageFont.truetype("C:/Windows/Fonts/segoesc.ttf", 92)
+    for i, ln in enumerate(["Hello i am", "an example", "make things quick", "please."]):
+        dd.text((110, 300 + i * 180), ln, font=sc, fill=(255, 255, 255))
+    out, info = eruku.prepare_style(dark, return_info=True)
+    check("white-on-dark is inverted", info["inverted"], str(info))
+    check("all four lines located", info["lines_found"] == 4, str(info))
+    check("longest line chosen", info["line_used"] == 3, str(info))
+    check("a real strip, not a 64x64 smudge", out.width > 300 and out.height == 64,
+          "%dx%d" % out.size)
+    arr = np.asarray(out.convert("L"))
+    check("ink is dark on light after inversion", arr.mean() > 140, "mean %.0f" % arr.mean())
+    check("ruled lines did not survive the crop",
+          (np.asarray(out.convert("L")) < 100).mean() < 0.35,
+          "ink %.3f" % (np.asarray(out.convert("L")) < 100).mean())
+
+    # A real note carries stickers and doodles. Picking the band with the most
+    # ink chose a sticker and handed Eruku a picture to imitate.
+    stick = dark.copy()
+    sd = ImageDraw.Draw(stick)
+    sd.polygon([(20, 30), (300, 10), (520, 120), (60, 140)], fill=(150, 150, 150))
+    sd.ellipse([(60, 60), (240, 130)], fill=(230, 120, 160))
+    sd.rectangle([(1120, 10), (1300, 130)], fill=(200, 200, 205))
+    out2, info2 = eruku.prepare_style(stick, return_info=True)
+    check("stickers rejected, writing chosen", info2["skipped_graphics"] >= 1
+          and not info2["fallback"], str(info2))
+    check("chose a handwriting line, not the graphic", out2.width > 300, "%dx%d" % out2.size)
+
+    # Two SMALL stickers in opposite corners. As one band they span the full
+    # width, look sparse (all that gap), have thin strokes -- and so passed every
+    # "is this writing?" test and beat every real line on width.
+    corners = dark.copy()
+    cd = ImageDraw.Draw(corners)
+    cd.polygon([(30, 20), (300, 10), (430, 100), (70, 120)], fill=(120, 120, 124))
+    cd.rectangle([(1150, 20), (1290, 115)], outline=(210, 210, 215), width=6)
+    cd.ellipse([(1195, 45), (1255, 100)], outline=(150, 150, 155), width=6)
+    out3, info3 = eruku.prepare_style(corners, return_info=True)
+    boxes = {c["index"]: c for c in info3["candidates"]}
+    corner_blocks = [c for c in info3["candidates"] if c["box"][1] < 200]
+    check("far-apart corner stickers split into separate blocks",
+          len(corner_blocks) >= 2, "%d blocks above y=200" % len(corner_blocks))
+    check("neither corner sticker counts as writing",
+          all(not c["looks_like_writing"] for c in corner_blocks),
+          str([(c["index"] + 1, c["looks_like_writing"]) for c in corner_blocks]))
+    check("a handwriting line is chosen instead",
+          boxes[info3["line_used"] - 1]["box"][1] > 200 and out3.width > 300,
+          "chose block %s, strip %dx%d" % (info3["line_used"], out3.width, out3.height))
+
+    print("\n1c. Faint hairline styles")
+    # A stylus note is a 1-2px hairline. Scaled to a 64px strip it nearly
+    # vanishes, and Eruku faithfully rendered "nearly nothing" -- a blank page.
+    hair = Image.new("RGB", (900, 200), "white")
+    hd = ImageDraw.Draw(hair)
+    hd.text((20, 150), "a thin stylus line of writing", fill=(150, 150, 150),
+            font=ImageFont.truetype("C:/Windows/Fonts/segoesc.ttf", 90), anchor="ls")
+    strip, hinfo = eruku.prepare_style(hair, return_info=True)
+    hm = eruku._measure_strip(strip)
+    check("faint hairline style is boosted",
+          hinfo["boosted"] and hm["darkness"] <= eruku.MAX_STYLE_DARKNESS,
+          "boosted=%s darkness=%.0f mass=%.3f" % (hinfo["boosted"], hm["darkness"], hm["ink_mass"]))
+    if (OUT / "iam_style_1.png").exists():
+        _, sinfo = eruku.prepare_style(Image.open(OUT / "iam_style_1.png"), return_info=True)
+        check("an already-solid style is left alone", not sinfo["boosted"], str(sinfo["boosted"]))
+    _, did = eruku._lift_faint(Image.new("RGB", (400, 64), "white"))
+    check("a genuinely blank render is NOT faked into ink", not did)
+
+    print("\n1d. Style analyser")
+    ids = {c[0] for c in eruku.CHECKS}
+    check("every check has help text", ids <= set(eruku.CHECK_HELP), str(ids))
+    if (OUT / "iam_style_1.png").exists():
+        a = eruku.analyse_style(Image.open(OUT / "iam_style_1.png"))
+        check("known-good reference passes", a["verdict"] == "pass", a["summary"])
+        check("all checks reported", len(a["checks"]) == len(eruku.CHECKS),
+              "%d checks" % len(a["checks"]))
+        check("source resolution is skipped for a ready-made strip",
+              len(eruku.analyse_style(
+                  eruku.prepare_style(Image.open(OUT / "iam_style_1.png"), boost=False)
+              )["checks"]) == len(eruku.CHECKS) - 1)
+        check("raw and corrected both reported",
+              all("raw" in c and "value" in c for c in a["checks"]))
+    ah = eruku.analyse_style(hair)
+    dark_check = next(c for c in ah["checks"] if c["id"] == "darkness")
+    check("hairline style flagged as corrected",
+          dark_check["corrected"] and dark_check["raw"] > dark_check["value"],
+          "raw=%.0f -> %.0f" % (dark_check["raw"], dark_check["value"]))
+    check("the boost is surfaced as a finding",
+          any(k == "warn" and "thin" in t for k, t in ah["findings"]),
+          str(ah["findings"]))
+    # A picture with no writing at all must come back as a failure.
+    only_pic = Image.new("RGB", (1200, 400), "white")
+    op = ImageDraw.Draw(only_pic)
+    op.ellipse([(400, 60), (800, 340)], fill=(40, 40, 40))
+    apic = eruku.analyse_style(only_pic)
+    check("an image with no writing fails", apic["verdict"] == "fail", apic["summary"])
+
+    print("\n1e. Thresholds agree with the calibration sweep")
+    # Every expectation here is a row from sweep_calibrate.py, so if a threshold
+    # is edited away from the measured boundary these fail.
+    if (OUT / "iam_style_1.png").exists():
+        base64px = eruku.prepare_style(Image.open(OUT / "iam_style_1.png"), boost=False)
+        short = eruku.analyse_style(base64px.crop((0, 0, 66, 64)))
+        check("the length that rendered blank now fails", short["verdict"] == "fail",
+              short["summary"])
+        okay = eruku.analyse_style(base64px.crop((0, 0, 528, 64)))
+        check("a length that rendered cleanly still passes", okay["verdict"] == "pass",
+              okay["summary"])
+        # Contrast swept 200 -> 67 with no failure, so it must never fail alone.
+        a = np.asarray(base64px.convert("L")).astype(np.float32)
+        low_contrast = Image.fromarray(
+            np.clip(20.0 + (a / 255.0) * (105.0 - 20.0), 0, 255).astype(np.uint8),
+            "L").convert("RGB")
+        lc = eruku.analyse_style(low_contrast)
+        check("low contrast alone does not fail (swept clean to 67)",
+              lc["verdict"] != "fail", lc["summary"])
+        # Thin strokes swept to 1.0px without failing, so thinness alone must not.
+        thin = base64px.convert("L").filter(ImageFilter.MaxFilter(3)).convert("RGB")
+        tm = eruku._measure_strip(thin)
+        check("thin strokes alone do not fail",
+              eruku.analyse_style(thin)["verdict"] != "fail",
+              "thickness=%.1f" % tm["thickness"])
+
+    print("\n1f. Auto-fix (must not rewrite the handwriting)")
+    faint_src = Image.new("RGB", (1400, 300), "white")
+    fd2 = ImageDraw.Draw(faint_src)
+    fd2.text((30, 220), "a faint line of handwriting to repair", fill=(178, 178, 178),
+             font=ImageFont.truetype("C:/Windows/Fonts/segoesc.ttf", 88), anchor="ls")
+    fx = eruku.autofix_style(faint_src)
+    check("a faint sample is repaired", fx["meets_checklist"],
+          "mass %.3f -> %.3f" % (fx["before"]["ink_mass"], fx["after"]["ink_mass"]))
+    check("and the handwriting is NOT altered", not fx["handwriting_altered"],
+          str([st["label"] for st in fx["steps"]]))
+    check("every step declares whether it changes the writing",
+          all("changes_handwriting" in st for st in fx["steps"]))
+    check("stroke thickening never runs unless asked",
+          not any(st["changes_handwriting"] for st in fx["steps"]))
+    # Something genuinely beyond repair must be reported, not faked.
+    if (OUT / "iam_style_1.png").exists():
+        tiny = eruku.prepare_style(Image.open(OUT / "iam_style_1.png"),
+                                   boost=False).crop((0, 0, 100, 64))
+        ft = eruku.autofix_style(tiny)
+        check("an unfixable sample is reported honestly",
+              not ft["meets_checklist"] and ft["remaining"],
+              str([r["id"] for r in ft["remaining"]]))
+        check("the reason explains why it cannot be fixed",
+              any("longer" in r["reason"] for r in ft["remaining"]),
+              str([r["reason"][:50] for r in ft["remaining"]]))
+
+    print("\n2. Degenerate-output detection (real fixtures from the live Space)")
+    good_p, bad_p = OUT / "eruku_iam.png", OUT / "eruku_out.png"
+    if good_p.exists():
+        rep = eruku.inspect_output(Image.open(good_p), "The quick brown fox jumps over the lazy dog")
+        check("healthy fixture accepted", rep["ok"], str(rep))
+    else:
+        print("     (no healthy fixture on disk, skipping)")
+    if bad_p.exists():
+        rep = eruku.inspect_output(Image.open(bad_p), "Handwriting Studio now speaks Eruku")
+        check("degenerate fixture rejected", not rep["ok"], str(rep))
+    else:
+        print("     (no degenerate fixture on disk, skipping)")
+
+    check("runaway width rejected", not eruku.inspect_output(fake_strip(6000), "short text")["ok"])
+    check("blank output rejected",
+          not eruku.inspect_output(Image.new("RGB", (600, 64), "white"), "some text")["ok"])
+    check("faded/truncated output rejected",
+          not eruku.inspect_output(fake_strip(600, ink_to=0.4), "a" * 40)["ok"])
+    check("normal output accepted", eruku.inspect_output(fake_strip(620), "a" * 40)["ok"])
+
+    print("\n2b. Smear detection (a real blob from a local render)")
+    blob = OUT / "smear_fixture.png"
+    if blob.exists():
+        rep = eruku.inspect_output(Image.open(blob), "Eruku")
+        check("unreadable smear rejected", rep["smeared"] and not rep["ok"], str(rep))
+    else:
+        print("     (no smear fixture on disk, skipping)")
+    short_ok = OUT / "probe_IAM_style_+_short_text.png"
+    if short_ok.exists():
+        rep = eruku.inspect_output(Image.open(short_ok), "Hello there")
+        check("short but legible line NOT rejected", rep["ok"], str(rep))
+
+    print("\n3. Text wrapping")
+    lines = eruku.wrap_text("one two three four five six seven eight nine ten", 20)
+    check("wraps to the character budget", all(len(l) <= 20 for l in lines),
+          "%d lines: %r" % (len(lines), lines))
+    check("blank lines preserved", eruku.wrap_text("a\n\nb", 40) == ["a", "", "b"],
+          repr(eruku.wrap_text("a\n\nb", 40)))
+    check("a single over-long word is not dropped",
+          "supercalifragilistic" in " ".join(eruku.wrap_text("supercalifragilistic", 5)))
+    # Short lines smear, so a slight overflow beats orphaning a tiny one.
+    check("tiny orphan line is merged away",
+          eruku.wrap_text("Handwriting Studio runs Eruku", 28) == ["Handwriting Studio runs Eruku"],
+          repr(eruku.wrap_text("Handwriting Studio runs Eruku", 28)))
+    check("when it cannot merge, it maximises the shorter line",
+          min(len(l) for l in eruku.wrap_text("Handwriting Studio runs Eruku", 23)) >= 11,
+          repr(eruku.wrap_text("Handwriting Studio runs Eruku", 23)))
+    check("no orphan shorter than the smear floor",
+          all(len(l) >= eruku.MIN_CHARS for l in eruku.wrap_text("Hello this is my own handwriting", 28)),
+          repr(eruku.wrap_text("Hello this is my own handwriting", 28)))
+    check("no orphan under a third of the width",
+          all(len(l) >= 20 * 0.35 for l in eruku.wrap_text("alpha beta gamma delta eps", 20) if l),
+          repr(eruku.wrap_text("alpha beta gamma delta eps", 20)))
+
+    print("\n4. Page composition (cache-seeded, no network)")
+    prof = profiles.create("Eruku Compose Test")
+    pid = prof["id"]
+    buf = OUT / "_style_for_compose.png"
+    prepared.save(buf)
+
+    text = "hello from the cache"
+    key = eruku._cache_key(buf.read_bytes(), text, "")
+    src = good_p if good_p.exists() else None
+    if src:
+        shutil.copyfile(src, eruku.CACHE_DIR / (key + ".png"))
+        img, rep = eruku.generate_line(buf, text, "")
+        check("cache hit avoids any network call", rep["cached"] is True, str(rep))
+
+        result = eruku.render(profiles.load(pid), text, buf, style_text="",
+                              page="a4", x_height=32, paper="ruled")
+        page = result["pages"][0]
+        check("composed an A4 page", page.size == (1240, 1754), str(page.size))
+        arr = np.asarray(page.convert("L"))
+        check("ink actually landed on the page", (arr < 128).sum() > 300,
+              "%d dark px" % int((arr < 128).sum()))
+        check("no failed lines", result["failed"] == 0, str(result["reports"]))
+        (eruku.CACHE_DIR / (key + ".png")).unlink(missing_ok=True)
+    else:
+        print("     (no fixture to seed the cache with, skipping)")
+
+    print("\n5. Error mapping")
+    for raw, expect in [("You have exceeded your ZeroGPU quota (90s requested vs 83s left)", "quota"),
+                        ("HTTP 429 Too Many Requests", "rate-limited"),
+                        ("Read timed out", "timed out"),
+                        ("Failed to connect to host", "internet")]:
+        m = str(eruku._friendly(RuntimeError(raw)))
+        check("%-22s -> friendly message" % raw.split()[0], expect in m.lower(), m[:90])
+
+    print("\n6. Backend selection")
+    check("fp32 on a 6 GB card (measured 11x faster than autocast fp16)",
+          eruku._resolve_dtype(6.0) == "float32", eruku._resolve_dtype(6.0))
+    check("fp16 only on a genuinely small card", eruku._resolve_dtype(3.0) == "float16",
+          eruku._resolve_dtype(3.0))
+    ti = eruku.torch_info()
+    check("torch probed without crashing", "cuda" in ti and "vram_gb" in ti, str(ti))
+    check("backend resolves to something usable",
+          eruku.active_backend() in ("local", "space"), eruku.active_backend())
+    check("local chosen only when CUDA is really present",
+          eruku.BACKEND != "auto" or (eruku.active_backend() == "local") == bool(ti["cuda"]),
+          "cuda=%s backend=%s" % (ti["cuda"], eruku.active_backend()))
+    check("OOM gets an actionable message",
+          "float16" in str(eruku._friendly(RuntimeError("CUDA out of memory"))),
+          str(eruku._friendly(RuntimeError("CUDA out of memory")))[:80])
+
+    print("\n6a. Whiteboard stitching and scoring")
+    # Multi-line is natural to write on, but Eruku needs ONE line -- the lines
+    # must be joined end to end rather than squashed into a 64px strip.
+    boardimg = Image.new("RGB", (1000, 420), "white")
+    bd = ImageDraw.Draw(boardimg)
+    for line in range(3):
+        y = 90 + line * 110
+        for word in range(4):
+            x = 50 + word * 220
+            bd.line([(x + i * 3, y - int(18 * np.sin(i / 6.0))) for i in range(60)],
+                    fill=(20, 32, 60), width=6)
+    strip, joined = eruku.stitch_board(boardimg)
+    check("all three lines are joined, none dropped", joined == 3, "joined=%d" % joined)
+    check("the result is one wide line, not a stack",
+          strip.width > strip.height * 6, "%dx%d" % strip.size)
+    prepared = eruku.prepare_style(strip)
+    check("the joined strip is far longer than one line alone",
+          prepared.width > 600, "%dpx" % prepared.width)
+    empty_strip, n = eruku.stitch_board(Image.new("RGB", (800, 300), "white"))
+    check("an empty board reports nothing to join", n == 0)
+
+    a_good = eruku.analyse_style(Image.open(OUT / "iam_style_1.png")) \
+        if (OUT / "iam_style_1.png").exists() else None
+    if a_good:
+        check("a good reference scores high", eruku.score_style(a_good) >= 90,
+              str(eruku.score_style(a_good)))
+    blob = Image.new("RGB", (1200, 400), "white")
+    ImageDraw.Draw(blob).ellipse([(400, 60), (800, 340)], fill=(40, 40, 40))
+    check("a picture scores far lower than writing",
+          eruku.score_style(eruku.analyse_style(blob)) < 60,
+          str(eruku.score_style(eruku.analyse_style(blob))))
+
+    print("\n6b. Cancellation")
+    eruku.set_progress("t_cancel", stage="generate", done=1, total=5)
+    check("an unknown job cannot be cancelled", not eruku.cancel_job("no-such-job"))
+    check("a running job can be cancelled", eruku.cancel_job("t_cancel"))
+    check("the flag is visible to the render loop", eruku.is_cancelled("t_cancel"))
+    check("other jobs are unaffected", not eruku.is_cancelled("some-other-job"))
+    check("cancelling without a job id is a no-op",
+          not eruku.cancel_job(None) and not eruku.is_cancelled(None))
+
+    print("\n7. Status reporting")
+    st = eruku.status()
+    check("status reports backend + hardware",
+          set(["installed", "has_token", "space", "ready", "backend", "gpu", "weights_present"]) <= set(st),
+          str(st))
+
+    profiles.delete(pid)
+    print("\n%s  (%d failed)" % ("ALL PASSED" if not FAILS else "FAILURES: " + ", ".join(FAILS), len(FAILS)))
+    return 1 if FAILS else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
