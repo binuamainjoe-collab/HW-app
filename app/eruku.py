@@ -48,6 +48,28 @@ PX_PER_CHAR = 15.5          # measured on healthy output
 MAX_LINES = int(os.environ.get("ERUKU_MAX_LINES", "12"))
 MIN_CHARS = 18              # below this the model tends to smear a line
 
+# Generation bounds. The model emits one token per 8 px of strip width
+# (modeling_eruku.py generate(): one latent column-group per pass of the loop,
+# VAE stride 8; measured 149 tokens -> 1165 px, 104 tokens -> 801 px) and stops
+# only when it predicts its EOG token (line ~276) -- otherwise it runs to
+# max_new_tokens. Natural length is style dependent: 15.5 px/char on the
+# reference PX_PER_CHAR came from, 27 px/char on a wider hand (profile
+# c1c15dd1fafe). inspect_output rejects anything >= 40 px/char, so the cap sits
+# at PX_PER_CHAR * TOKEN_MARGIN (~40 px/char): a line that needs more is
+# already a failure. Runaways seen: "Goodbye" never hit EOG in 400 tokens.
+PX_PER_TOKEN = 8
+TOKEN_MARGIN = 2.6
+TOKEN_SLACK = 16
+TOKEN_FLOOR = 48
+TOKEN_CEIL = 512
+# Warm speed measured at ~0.08-0.2 s/token on an RTX 4050 (fp32); this budget
+# is generous for that but bounds a runaway to about a minute or two. The first
+# generation after load pays one-off warm-up (15 s up to ~2 min).
+TIME_BASE_S = 30.0
+TIME_PER_TOKEN_S = 0.15
+TIME_FIRST_CALL_S = 120.0
+_warmed = False
+
 # Live progress for the UI. Generation is a long blocking call, so the render
 # publishes where it is and the browser polls it -- the animation shown while
 # waiting reflects real state instead of a decorative loop.
@@ -163,10 +185,9 @@ def set_progress(job, **fields):
 def cancel_job(job):
     """Ask a running render to stop.
 
-    A single line is one blocking call inside the model with no interruption
-    hook, so this takes effect between lines -- the line in flight finishes
-    (~7.5s) and nothing further is generated. Whatever completed is still
-    returned rather than thrown away.
+    Checked between lines and, on the local backend, between tokens of the line
+    in flight (see _StopGuard), so Stop lands within a fraction of a second.
+    Lines that completed are still returned rather than thrown away.
     """
     if not job:
         return False
@@ -283,27 +304,93 @@ def unload_local():
         pass
 
 
-def _local_generate(style_path, gen_text, style_text=""):
+def max_tokens_for(gen_text):
+    """Token cap for a line: expected width x margin, clamped. Pure logic."""
+    expected = len(gen_text or "") * PX_PER_CHAR / PX_PER_TOKEN
+    return int(max(TOKEN_FLOOR, min(TOKEN_CEIL, expected * TOKEN_MARGIN + TOKEN_SLACK)))
+
+
+def time_limit_for(max_new_tokens, first_call=False):
+    """Wall-clock budget in seconds for one line. Pure logic."""
+    return (TIME_BASE_S + TIME_PER_TOKEN_S * max_new_tokens
+            + (TIME_FIRST_CALL_S if first_call else 0.0))
+
+
+class _StopGuard:
+    """Forward hook on the model's special-token head.
+
+    generate_handwriting forwards no kwargs (no StoppingCriteria / max_time), but
+    its loop calls t5_to_special once per token and ends cleanly when the argmax
+    is EOG. This hook counts tokens and, on cancel or timeout, rewrites the
+    output so EOG wins -- the loop then stops itself and still decodes whatever
+    was generated. Nothing in the Hugging Face cache is touched.
+    """
+    EOG = 1
+
+    def __init__(self, max_new_tokens, limit_s, job=None):
+        self.cap, self.limit_s, self.job = max_new_tokens, limit_s, job
+        self.t0 = time.time()
+        self.steps = 0
+        self.last = None
+        self.reason = None
+
+    def __call__(self, module, args, output):
+        self.steps += 1
+        if self.reason is None:
+            if is_cancelled(self.job):
+                self.reason = "cancelled"
+            elif time.time() - self.t0 > self.limit_s:
+                self.reason = "time_limit"
+        if self.reason:
+            forced = output.new_full(output.shape, -1e4)
+            forced[..., self.EOG] = 1e4
+            return forced
+        self.last = int(output.argmax(dim=-1).reshape(-1)[0].item())
+        return None
+
+    @property
+    def stopped(self):
+        if self.reason:
+            return self.reason
+        if self.steps >= self.cap and self.last != self.EOG:
+            return "token_cap"
+        return None
+
+
+def _local_generate(style_path, gen_text, style_text="", job=None, info=None,
+                    max_new_tokens=None):
+    """Generate one strip. `info`, if given, receives stopped/tokens/max_new_tokens."""
+    global _warmed
     import torch
     state = load_local()
+    cap = int(max_new_tokens or max_tokens_for(gen_text))
+    guard = _StopGuard(cap, time_limit_for(cap, first_call=not _warmed), job)
     style = Image.open(style_path).convert("RGB")
     if style.height != STRIP_H:
         style = prepare_style(style)
     # The model builds its input tensors in fp32 internally, so fp16 weights
     # would hit a dtype mismatch. autocast casts op inputs to match instead.
     half = state["dtype"] == "float16"
+    handle = state["model"].t5_to_special.register_forward_hook(guard)
     try:
         with torch.inference_mode(), torch.autocast("cuda", dtype=torch.float16, enabled=half):
             out = state["model"].generate_handwriting(
                 style_image=style, gen_text=gen_text,
-                style_text=style_text or "", cfg_scale=1.25, max_new_tokens=512)
+                style_text=style_text or "", cfg_scale=1.25, max_new_tokens=cap)
     except Exception as e:
         if "out of memory" in str(e).lower():
             torch.cuda.empty_cache()
             if state["dtype"] == "float32":
                 load_local(force_dtype="float16")     # retry smaller, once
-                return _local_generate(style_path, gen_text, style_text)
+                return _local_generate(style_path, gen_text, style_text, job, info,
+                                       max_new_tokens)
         raise _friendly(e)
+    finally:
+        handle.remove()
+    _warmed = True
+    if info is not None:
+        info.update({"stopped": guard.stopped, "tokens": guard.steps,
+                     "max_new_tokens": cap})
     return out.convert("RGB") if isinstance(out, Image.Image) else Image.open(out).convert("RGB")
 
 
@@ -571,8 +658,12 @@ def _cache_key(style_bytes, gen_text, style_text):
     return h.hexdigest()[:24]
 
 
-def generate_line(style_path, gen_text, style_text="", use_cache=True):
-    """One generation, local or hosted. Returns (PIL strip, report dict)."""
+def generate_line(style_path, gen_text, style_text="", use_cache=True, job=None):
+    """One generation, local or hosted. Returns (PIL strip, report dict).
+
+    report["stopped"] is None for a natural finish, else "token_cap",
+    "time_limit" or "cancelled" (local backend); such output is never cached.
+    """
     if active_backend() != "local":
         from gradio_client import handle_file
     else:
@@ -588,8 +679,9 @@ def generate_line(style_path, gen_text, style_text="", use_cache=True):
         return img, rep
 
     t0 = time.time()
+    gen_info = {}
     if active_backend() == "local":
-        img = _local_generate(style_path, gen_text, style_text)
+        img = _local_generate(style_path, gen_text, style_text, job=job, info=gen_info)
     else:
         client = get_client()
         try:
@@ -606,7 +698,12 @@ def generate_line(style_path, gen_text, style_text="", use_cache=True):
     img, lifted = _lift_faint(img)
     rep = inspect_output(img, gen_text)
     rep.update({"cached": False, "seconds": round(time.time() - t0, 1),
-                "lifted": bool(lifted), "backend": active_backend()})
+                "lifted": bool(lifted), "backend": active_backend(),
+                "stopped": gen_info.get("stopped"),
+                "tokens": gen_info.get("tokens"),
+                "max_new_tokens": gen_info.get("max_new_tokens")})
+    if rep["stopped"]:
+        rep["ok"] = False       # truncated or cut short: never show it as good
     if rep["ok"]:
         img.save(cached)        # only cache good output
     return img, rep
@@ -713,7 +810,11 @@ def render(profile, text, style_path, style_text="", job=None, **overrides):
             strips.append(None)
             continue
         set_progress(job, stage="generate", done=done, total=to_draw, line=ln)
-        img, rep = generate_line(style_path, ln, style_text)
+        img, rep = generate_line(style_path, ln, style_text, job=job)
+        if rep.get("stopped") == "cancelled":       # Stop pressed mid-line
+            cancelled = True
+            set_progress(job, stage="cancelled", done=done, total=to_draw)
+            break
         done += 1
         set_progress(job, stage="generate", done=done, total=to_draw,
                      line=ln, last_ok=rep["ok"], cached=rep.get("cached", False))

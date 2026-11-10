@@ -350,6 +350,54 @@ def main():
     check("cancelling without a job id is a no-op",
           not eruku.cancel_job(None) and not eruku.is_cancelled(None))
 
+    print("\n6c. Generation bounds (no GPU)")
+    caps = [eruku.max_tokens_for(t) for t in ("A", "Thanks.", "x" * 43, "x" * 120, "x" * 5000)]
+    check("a tiny line gets the floor, not zero", caps[0] == eruku.TOKEN_FLOOR, str(caps))
+    check("cap never exceeds the 512 ceiling", max(caps) == eruku.TOKEN_CEIL == 512, str(caps))
+    check("cap grows with text length", caps[0] <= caps[1] < caps[2] < caps[3], str(caps))
+    check("empty text still bounded", eruku.max_tokens_for("") == eruku.TOKEN_FLOOR)
+    # measured on a wide hand: 43 chars ran 149 tokens, 29 chars ran 104
+    check("cap leaves room for a wide hand (27 px/char)",
+          eruku.max_tokens_for("x" * 43) >= 149 * 1.3 and eruku.max_tokens_for("x" * 29) >= 104 * 1.3,
+          "%d / %d" % (eruku.max_tokens_for("x" * 43), eruku.max_tokens_for("x" * 29)))
+    check("time limit scales with cap and allows first-call warm-up",
+          eruku.time_limit_for(48) < eruku.time_limit_for(512)
+          and eruku.time_limit_for(48, first_call=True) > eruku.time_limit_for(48) + 60)
+    check("a runaway is bounded to a couple of minutes warm",
+          eruku.time_limit_for(512) <= 150, "%.0fs" % eruku.time_limit_for(512))
+
+    import inspect as _inspect
+    import torch
+
+    def fire(guard, special):
+        out = torch.zeros(1, 1, 3)
+        out[..., special] = 5.0
+        return guard(None, (), out)
+
+    g = eruku._StopGuard(3, 999)
+    r = [fire(g, 2), fire(g, 2), fire(g, 2)]
+    check("guard leaves a healthy step untouched", all(x is None for x in r))
+    check("guard reports token_cap when the cap is hit without EOG", g.stopped == "token_cap")
+    g = eruku._StopGuard(3, 999)
+    fire(g, 2)
+    fire(g, 2)
+    fire(g, 1)
+    check("EOG on the last step is a natural finish, not a cap", g.stopped is None)
+    g = eruku._StopGuard(100, -1.0)
+    forced = fire(g, 2)
+    check("expired time limit forces EOG and reports time_limit",
+          forced is not None and int(forced.argmax(-1).item()) == 1 and g.stopped == "time_limit")
+    eruku.set_progress("t_guard", stage="generate")
+    g = eruku._StopGuard(100, 999, job="t_guard")
+    check("guard does not stop an uncancelled job", fire(g, 2) is None)
+    eruku.cancel_job("t_guard")
+    forced = fire(g, 2)
+    check("Stop mid-line forces EOG and reports cancelled",
+          forced is not None and int(forced.argmax(-1).item()) == 1 and g.stopped == "cancelled")
+    check("job threads through generate_line and _local_generate, optionally",
+          all(_inspect.signature(f).parameters["job"].default is None
+              for f in (eruku.generate_line, eruku._local_generate)))
+
     print("\n7. Status reporting")
     st = eruku.status()
     check("status reports backend + hardware",

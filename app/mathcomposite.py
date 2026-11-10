@@ -7,19 +7,15 @@ image at each of those positions and returns the finished equation.
 Where the glyph images come from is deliberately swappable. A provider only has
 to answer `glyph(char, size, italic) -> (mask, ascent)`, so the same compositor
 serves a font, a captured profile, or a generative model without knowing which.
-Results are cached by (provider, char, size bucket, italic), because an equation
-repeats characters constantly and a cache miss may be an expensive API call.
+Results are memoised in memory by (char, size bucket, italic), because an
+equation repeats characters constantly.
 """
-import hashlib
 from collections import Counter
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from . import config
-
-CACHE_DIR = config.DATA_DIR / "glyph_cache"
-CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
 # Glyph images are cached per size bucket rather than per exact pixel size --
 # rendering at 76px and 77px would otherwise be two separate expensive calls.
@@ -188,38 +184,37 @@ class ProfileProvider:
 
 
 class CachedProvider:
-    """Memoises another provider on disk, keyed by char, size bucket and slant."""
+    """Memoises another provider in memory, for the life of this object only.
+
+    Keyed by char, size bucket and slant. Nothing is written to disk: a disk
+    key built from the provider name alone served one profile's letters to
+    another and never showed a recaptured letter. Fonts and profile glyphs are
+    cheap to draw, so a per-request memo is all that is needed.
+    """
 
     def __init__(self, inner):
         self.inner = inner
         self.name = inner.name
         self.hits = 0
         self.misses = 0
+        self._memo = {}
 
     def glyph(self, char, size, italic=False):
         b = _bucket(size)
-        key = hashlib.sha256(
-            ("%s|%s|%d|%d" % (self.name, char, b, int(italic))).encode("utf-8")
-        ).hexdigest()[:20]
-        path = CACHE_DIR / (key + ".png")
-        meta = CACHE_DIR / (key + ".txt")
-        if path.exists() and meta.exists():
-            try:
-                self.hits += 1
-                return Image.open(path).convert("L"), float(meta.read_text())
-            except Exception:
-                pass
+        key = (char, b, bool(italic))
+        if key in self._memo:
+            self.hits += 1
+            got = self._memo[key]
+            return None if got is None else (got[0].copy(), got[1])
         self.misses += 1
         got = self.inner.glyph(char, b, italic)
-        if got is None:
-            return None
-        img, ascent = got
-        try:
-            img.save(path)
-            meta.write_text(str(ascent))
-        except Exception:
-            pass
-        return img, ascent
+        self._memo[key] = got
+        return None if got is None else (got[0].copy(), got[1])
+
+
+# Backstops against a hostile or broken layout asking for a gigantic canvas.
+MAX_CANVAS_PX = 40_000_000       # one equation's mask
+MAX_SHEET_PX = 120_000_000       # all masks of one sheet together
 
 
 def _draw_mask(layout, provider, scale=1.0, padding=6):
@@ -232,6 +227,8 @@ def _draw_mask(layout, provider, scale=1.0, padding=6):
     """
     W = max(1, int(round(layout["width"] * scale)) + padding * 2)
     H = max(1, int(round(layout["height"] * scale)) + padding * 2)
+    if W * H > MAX_CANVAS_PX:
+        raise ValueError("That equation would be drawn too large (%d x %d px)." % (W, H))
     canvas = Image.new("L", (W, H), 0)          # accumulated ink
 
     drawn, missing = 0, []
@@ -280,6 +277,8 @@ def _draw_mask(layout, provider, scale=1.0, padding=6):
         ch = st.get("char", "√")
         tw = max(1, int(round(st["w"] * scale)))
         th = max(1, int(round(st["h"] * scale)))
+        if tw * th > MAX_CANVAS_PX or max(tw, th) > 20000:
+            raise ValueError("That equation has a stretched symbol that is too large.")
         got = provider.glyph(ch, max(8.0, st["h"] * scale * 0.9))
         if not got:
             missing.append(ch)
@@ -422,9 +421,12 @@ def compose_page(layouts, provider, paper="notebook", page="a4", ink=None,
             shrunk = True
 
     # Draw each equation once, then place the finished masks.
-    blocks, missing = [], []
+    blocks, missing, spent = [], [], 0
     for l in layouts:
         mask, rep = _draw_mask(l, provider, scale=scale, padding=BLOCK_PAD)
+        spent += mask.width * mask.height
+        if spent > MAX_SHEET_PX:
+            raise ValueError("Those equations together are too large to draw.")
         missing.append(rep["missing"])
         base = _dominant_baseline(l)
         blocks.append({

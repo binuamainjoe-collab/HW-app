@@ -2,7 +2,7 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, maximum-scale=1, user-scalable=no">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="theme-color" content="#1a2b6d">
 <title>Handwriting Studio</title>
@@ -33,13 +33,15 @@
       <h2>New handwriting profile</h2>
       <p class="muted">A profile holds the handwriting samples Eruku copies from.</p>
       <div class="row">
-        <input id="newProfileName" type="text" placeholder="e.g. My everyday hand" maxlength="60">
+        <input id="newProfileName" type="text" aria-label="Name for the new profile" placeholder="e.g. My everyday hand" maxlength="60">
         <button id="createProfile" class="primary">Create</button>
       </div>
+      <div id="createMsg" class="msg"></div>
     </div>
     <div class="card">
       <h2>Your profiles</h2>
       <p class="muted small">Tap a profile to open its style images and whiteboard.</p>
+      <div id="profileMsg" class="msg"></div>
       <div id="profileList" class="profile-list"><p class="muted">Loading…</p></div>
     </div>
 
@@ -98,7 +100,7 @@
         parsed and drawn here <b>before</b> you generate a page, so a wrong formula is
         never written out silently. A missing letter in prose is obvious; a dropped
         minus sign in an eigenvalue problem is not.</p>
-      <textarea id="mathIn" rows="7" placeholder="Paste text containing $...$, $$ ... $$, or a bmatrix environment"></textarea>
+      <textarea id="mathIn" rows="7" aria-label="Text with equations to check" placeholder="Paste text containing $...$, $$ ... $$, or a bmatrix environment"></textarea>
       <div class="row wrap actions">
         <button id="mathCheck" class="primary">Check the maths</button>
         <button id="mathSheet">Preview the sheet</button>
@@ -189,63 +191,46 @@
       <div id="styleList" class="style-list"></div>
     </div>
 
-    <div class="card">
-      <h2>Style analyser <span class="tag">dev</span></h2>
-      <p class="muted">Runs an image through every check Eruku actually depends on, before
-        spending a render on it. Thresholds are calibrated against measured samples —
-        a reference that fails <b>ink coverage</b> or <b>stroke thickness</b> is the one
-        that comes back blank.</p>
-      <div class="row wrap">
-        <label class="btn">
-          Analyse an image
-          <input id="anFile" type="file" accept="image/*,application/pdf" hidden>
-        </label>
-        <button id="anStored">Analyse the saved reference</button>
-        <button id="anFix" class="primary">Auto-fix the saved reference</button>
-      </div>
-      <div class="row wrap fixopts">
-        <label class="check" title="Framing and tone never touch a stroke. Thickening does.">
-          <input id="anWeight" type="checkbox"> Allow stroke thickening (changes the writing)
-        </label>
-        <label class="check" title="Spends one render (~8s) to find out for real instead of trusting the metrics.">
-          <input id="anVerify" type="checkbox" checked> Verify with a test render
-        </label>
-      </div>
-      <div id="anMsg" class="msg"></div>
-      <div id="anOut" class="an hidden">
-        <div class="an-head">
-          <span id="anVerdict" class="an-badge"></span>
-          <span id="anSummary"></span>
+    <details class="adv">
+      <summary>Advanced</summary>
+      <div class="card">
+        <h2>Style analyser <span class="tag">dev</span></h2>
+        <p class="muted">Runs an image through every check Eruku actually depends on, before
+          spending a render on it. Thresholds are calibrated against measured samples —
+          a reference that fails <b>ink coverage</b> or <b>stroke thickness</b> is the one
+          that comes back blank.</p>
+        <div class="row wrap">
+          <label class="btn">
+            Analyse an image
+            <input id="anFile" type="file" accept="image/*,application/pdf" hidden>
+          </label>
+          <button id="anStored">Analyse the saved reference</button>
+          <button id="anFix" class="primary">Auto-fix the saved reference</button>
         </div>
-        <div class="an-strip"><span class="muted small">Strip sent to Eruku:</span>
-          <img id="anStrip" alt="prepared style strip"></div>
-        <table class="an-table">
-          <thead><tr><th>Check</th><th>As uploaded</th><th>After fixes</th><th>Needs</th><th></th></tr></thead>
-          <tbody id="anRows"></tbody>
-        </table>
-        <ul id="anFindings" class="an-findings"></ul>
+        <div class="row wrap fixopts">
+          <label class="check" title="Framing and tone never touch a stroke. Thickening does.">
+            <input id="anWeight" type="checkbox"> Allow stroke thickening (changes the writing)
+          </label>
+          <label class="check" title="Spends one render (~8s) to find out for real instead of trusting the metrics.">
+            <input id="anVerify" type="checkbox" checked> Verify with a test render
+          </label>
+        </div>
+        <div id="anMsg" class="msg"></div>
+        <div id="anOut" class="an hidden">
+          <div class="an-head">
+            <span id="anVerdict" class="an-badge"></span>
+            <span id="anSummary"></span>
+          </div>
+          <div class="an-strip"><span class="muted small">Strip sent to Eruku:</span>
+            <img id="anStrip" alt="prepared style strip"></div>
+          <table class="an-table">
+            <thead><tr><th>Check</th><th>As uploaded</th><th>After fixes</th><th>Needs</th><th></th></tr></thead>
+            <tbody id="anRows"></tbody>
+          </table>
+          <ul id="anFindings" class="an-findings"></ul>
+        </div>
       </div>
-    </div>
-
-    <!-- Full view of an upload, with every detected line offered as a choice. -->
-    <div id="styleViewer" class="sv hidden" role="dialog" aria-modal="true" aria-label="Style reference">
-      <div class="sv-panel">
-        <div class="sv-head">
-          <b id="svTitle">Uploaded image</b>
-          <button id="svClose" aria-label="Close">Close</button>
-        </div>
-        <p class="muted small" id="svHint"></p>
-        <div class="sv-current">
-          <span class="muted small">Style Eruku will copy:</span>
-          <img id="svStrip" alt="chosen line">
-        </div>
-        <div class="sv-imgwrap">
-          <img id="svImg" alt="the image you uploaded">
-          <div id="svBoxes"></div>
-        </div>
-        <div id="svLines" class="row wrap"></div>
-      </div>
-    </div>
+    </details>
   </section>
 
   <!-- ------------------------------------------------------- GENERATE -->
@@ -253,7 +238,7 @@
     <div class="gen-layout">
       <div class="card">
         <h2>Your text</h2>
-        <textarea id="genText" rows="7" placeholder="Type or paste anything…">The quick brown fox jumps over the lazy dog.</textarea>
+        <textarea id="genText" rows="7" aria-label="Text to write out in handwriting" placeholder="Type or paste anything…">The quick brown fox jumps over the lazy dog.</textarea>
         <div class="row wrap actions">
           <label class="btn">
             Import a document
@@ -413,6 +398,28 @@
     </div>
   </section>
 </main>
+
+  <!-- Full view of an upload, with every detected line offered as a choice. -->
+  <div id="styleViewer" class="sv hidden" role="dialog" aria-modal="true" aria-label="Style reference">
+    <div class="sv-panel">
+      <div class="sv-head">
+        <b id="svTitle">Uploaded image</b>
+        <button id="svClose" aria-label="Close">Close</button>
+      </div>
+      <p class="muted small" id="svHint"></p>
+      <div id="svMsg" class="msg"></div>
+      <div class="sv-current">
+        <span class="muted small">Style Eruku will copy:</span>
+        <img id="svStrip" alt="chosen line">
+      </div>
+      <div class="sv-imgwrap">
+        <img id="svImg" alt="the image you uploaded">
+        <div id="svBoxes"></div>
+      </div>
+      <div id="svLines" class="row wrap"></div>
+    </div>
+  </div>
+
 
 <script src="/static/vendor/katex/katex.min.js"></script>
 <script src="/static/katexglyphs.js"></script>

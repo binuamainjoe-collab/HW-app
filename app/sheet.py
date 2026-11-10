@@ -97,16 +97,40 @@ def sheet_pdf(chars=None, profile_name=""):
 
 
 # --------------------------------------------------------------------- reading
-def load_pages(data, filename=""):
-    """Return a list of BGR numpy pages from an uploaded PDF or image."""
+MAX_PIXELS = 60_000_000      # ~60 megapixels; a 48 MP phone photo still fits
+
+
+def load_pages(data, filename="", max_pages=None):
+    """Return a list of BGR numpy pages from an uploaded PDF or image.
+
+    `max_pages` limits how many PDF pages are rendered (None = all). Images
+    whose pixel count exceeds MAX_PIXELS are refused before being decoded.
+    """
     lower = (filename or "").lower()
     if lower.endswith(".pdf") or data[:5] == b"%PDF-":
         pdf = pdfium.PdfDocument(data)
         out = []
-        for i in range(len(pdf)):
-            pil = pdf[i].render(scale=config.DPI / 72).to_pil().convert("RGB")
-            out.append(cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR))
+        try:
+            n = len(pdf) if max_pages is None else min(len(pdf), max(1, int(max_pages)))
+            scale = config.DPI / 72
+            for i in range(n):
+                page = pdf[i]
+                w, h = page.get_size()
+                if w * scale * h * scale > MAX_PIXELS:
+                    raise ValueError("That PDF page is too large to read safely.")
+                pil = page.render(scale=scale).to_pil().convert("RGB")
+                out.append(cv2.cvtColor(np.asarray(pil), cv2.COLOR_RGB2BGR))
+        finally:
+            pdf.close()
         return out
+    try:
+        with Image.open(io.BytesIO(data)) as probe:      # reads the header only
+            w, h = probe.size
+    except Exception:
+        raise ValueError("Could not decode that file as an image or PDF.")
+    if w * h > MAX_PIXELS:
+        raise ValueError("That image is too large (%d megapixels; the limit is %d)."
+                         % (w * h // 1_000_000, MAX_PIXELS // 1_000_000))
     arr = cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_COLOR)
     if arr is None:
         raise ValueError("Could not decode that file as an image or PDF.")
@@ -204,7 +228,8 @@ def scan(data, filename="", chars=None):
     """Read a filled sheet. Returns (records, page_meta) for non-empty cells."""
     chars = chars or config.CHARSET
     results, meta = [], []
-    for pno, bgr in enumerate(load_pages(data, filename)):
+    for pno, bgr in enumerate(load_pages(data, filename,
+                                         max_pages=page_count(chars))):
         canon, registered = to_canonical(bgr)
         gray = ink_channel(canon)
         white = float(np.percentile(gray, 92))       # the paper's own white level

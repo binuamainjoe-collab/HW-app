@@ -10,7 +10,9 @@ character would blow up as soon as punctuation was captured.
 """
 import json
 import os
+import re
 import statistics
+import threading
 import time
 import uuid
 
@@ -28,11 +30,59 @@ def char_dir_name(ch):
     return "u%04x" % ord(ch)
 
 
+# ------------------------------------------------------------ id validation
+# Every id this app generates is lowercase hex cut from a uuid, so that is the
+# only shape accepted back. Anything else (".." or a backslash, which Windows
+# treats as a separator) is refused before it can reach a path.
+_ID_PATTERNS = {
+    "profile": re.compile(r"[0-9a-f]{12}"),     # uuid4().hex[:12]
+    "scan": re.compile(r"[0-9a-f]{12}"),        # uuid4().hex[:12]
+    "sample": re.compile(r"[0-9a-f]{10}"),      # uuid4().hex[:10]
+    "style": re.compile(r"[0-9a-f]{10}"),       # uuid4().hex[:10]
+    "scan_key": re.compile(r"[0-9]{3}"),        # "%03d" % index
+}
+
+
+class InvalidId(KeyError):
+    """An id that this app could never have generated. Reads as 'not found'."""
+
+
+def check_id(value, kind="profile"):
+    """Return `value` if it has the exact shape of a generated id, else raise."""
+    if not isinstance(value, str) or not _ID_PATTERNS[kind].fullmatch(value):
+        raise InvalidId("invalid %s id" % kind)
+    return value
+
+
+def is_valid_id(value, kind="profile"):
+    try:
+        check_id(value, kind)
+        return True
+    except InvalidId:
+        return False
+
+
+# One re-entrant lock per profile: every load -> modify -> save runs inside it,
+# so concurrent requests cannot overwrite each other's changes.
+_locks = {}
+_locks_guard = threading.Lock()
+
+
+def profile_lock(pid):
+    check_id(pid, "profile")
+    with _locks_guard:
+        lock = _locks.get(pid)
+        if lock is None:
+            lock = _locks[pid] = threading.RLock()
+        return lock
+
+
 def profile_dir(pid):
-    return config.PROFILES_DIR / pid
+    return config.PROFILES_DIR / check_id(pid, "profile")
 
 
 def glyph_path(pid, ch, sample_id):
+    check_id(sample_id, "sample")
     return profile_dir(pid) / "glyphs" / char_dir_name(ch) / f"{sample_id}.png"
 
 
@@ -71,12 +121,12 @@ def style_dir(pid):
 
 
 def style_ref_path(pid, ref_id):
-    return style_dir(pid) / ("%s.png" % ref_id)
+    return style_dir(pid) / ("%s.png" % check_id(ref_id, "style"))
 
 
 def style_src_path(pid, ref_id):
     """The image as uploaded, kept so it can be viewed and re-cropped."""
-    return style_dir(pid) / ("%s_src.png" % ref_id)
+    return style_dir(pid) / ("%s_src.png" % check_id(ref_id, "style"))
 
 
 def _json_path(pid):
@@ -86,9 +136,13 @@ def _json_path(pid):
 def _write_json(pid, data):
     p = _json_path(pid)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
-    os.replace(tmp, p)          # atomic: never leave a half-written profile
+    # A unique temp name per write, so two writers never share a temp file.
+    tmp = p.with_name("profile.%s.tmp" % uuid.uuid4().hex)
+    try:
+        tmp.write_text(json.dumps(data, indent=2), encoding="utf-8")
+        os.replace(tmp, p)      # atomic: never leave a half-written profile
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 DEFAULT_SETTINGS = {
@@ -135,16 +189,18 @@ def load(pid):
 
 
 def save(data):
-    data["updated"] = _now()
-    _write_json(data["id"], data)
+    with profile_lock(data["id"]):
+        data["updated"] = _now()
+        _write_json(data["id"], data)
     return data
 
 
 def delete(pid):
     import shutil
-    d = profile_dir(pid)
-    if d.exists():
-        shutil.rmtree(d, ignore_errors=True)
+    with profile_lock(pid):
+        d = profile_dir(pid)
+        if d.exists():
+            shutil.rmtree(d, ignore_errors=True)
 
 
 def list_all():
@@ -187,34 +243,39 @@ def coverage(profile):
 
 def add_sample(pid, ch, mask, baseline_y, unit, source="canvas"):
     """Analyse an ink mask and persist it as a new sample for `ch`."""
-    profile = load(pid)
-    m = glyphs.analyse(mask, baseline_y, unit)
+    load(pid)                                        # 404 for a missing profile
+    m = glyphs.analyse(mask, baseline_y, unit)       # slow, and touches no profile
     if m is None:
         return None
-    sample_id = uuid.uuid4().hex[:10]
-    path = glyph_path(pid, ch, sample_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(glyphs.mask_to_png_bytes(m.pop("mask")))
-    m.update({"id": sample_id, "source": source, "added": _now()})
-    profile["chars"].setdefault(ch, []).append(m)
-    recompute_stats(profile)
-    save(profile)
+    png = glyphs.mask_to_png_bytes(m.pop("mask"))
+    with profile_lock(pid):
+        profile = load(pid)
+        sample_id = uuid.uuid4().hex[:10]
+        path = glyph_path(pid, ch, sample_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(png)
+        m.update({"id": sample_id, "source": source, "added": _now()})
+        profile["chars"].setdefault(ch, []).append(m)
+        recompute_stats(profile)
+        save(profile)
     return m
 
 
 def delete_sample(pid, ch, sample_id):
-    profile = load(pid)
-    samples = profile["chars"].get(ch, [])
-    kept = [s for s in samples if s["id"] != sample_id]
-    if len(kept) == len(samples):
-        return False
-    profile["chars"][ch] = kept
-    if not kept:
-        profile["chars"].pop(ch, None)
-    glyph_path(pid, ch, sample_id).unlink(missing_ok=True)
-    recompute_stats(profile)
-    save(profile)
-    return True
+    check_id(sample_id, "sample")
+    with profile_lock(pid):
+        profile = load(pid)
+        samples = profile["chars"].get(ch, [])
+        kept = [s for s in samples if s["id"] != sample_id]
+        if len(kept) == len(samples):
+            return False
+        profile["chars"][ch] = kept
+        if not kept:
+            profile["chars"].pop(ch, None)
+        glyph_path(pid, ch, sample_id).unlink(missing_ok=True)
+        recompute_stats(profile)
+        save(profile)
+        return True
 
 
 # ------------------------------------------------------- Eruku style refs
@@ -224,56 +285,62 @@ def add_style_ref(pid, png_bytes, label="", transcription="", src_bytes=None, in
     The image arrives already normalised (see eruku.prepare_style) so this
     module never has to import the engine -- that would be a circular import.
     """
-    profile = load(pid)
-    ref_id = uuid.uuid4().hex[:10]
-    path = style_ref_path(pid, ref_id)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_bytes(png_bytes)
-    if src_bytes:
-        style_src_path(pid, ref_id).write_bytes(src_bytes)
-    ref = {
-        "id": ref_id,
-        "label": (label or "Style reference").strip()[:60],
-        "transcription": (transcription or "").strip(),
-        "added": _now(),
-        "has_source": bool(src_bytes),
-        "info": info or {},
-    }
-    profile.setdefault("style_refs", []).append(ref)
-    save(profile)
+    with profile_lock(pid):
+        profile = load(pid)
+        ref_id = uuid.uuid4().hex[:10]
+        path = style_ref_path(pid, ref_id)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(png_bytes)
+        if src_bytes:
+            style_src_path(pid, ref_id).write_bytes(src_bytes)
+        ref = {
+            "id": ref_id,
+            "label": (label or "Style reference").strip()[:60],
+            "transcription": (transcription or "").strip(),
+            "added": _now(),
+            "has_source": bool(src_bytes),
+            "info": info or {},
+        }
+        profile.setdefault("style_refs", []).append(ref)
+        save(profile)
     return ref
 
 
 def delete_style_ref(pid, ref_id):
-    profile = load(pid)
-    refs = profile.get("style_refs", [])
-    kept = [r for r in refs if r["id"] != ref_id]
-    if len(kept) == len(refs):
-        return False
-    profile["style_refs"] = kept
-    style_ref_path(pid, ref_id).unlink(missing_ok=True)
-    style_src_path(pid, ref_id).unlink(missing_ok=True)
-    save(profile)
-    return True
+    check_id(ref_id, "style")
+    with profile_lock(pid):
+        profile = load(pid)
+        refs = profile.get("style_refs", [])
+        kept = [r for r in refs if r["id"] != ref_id]
+        if len(kept) == len(refs):
+            return False
+        profile["style_refs"] = kept
+        style_ref_path(pid, ref_id).unlink(missing_ok=True)
+        style_src_path(pid, ref_id).unlink(missing_ok=True)
+        save(profile)
+        return True
 
 
 def update_style_ref(pid, ref_id, png_bytes=None, info=None, label=None):
     """Swap in a different crop of the same upload, keeping the source file."""
-    profile = load(pid)
-    for r in profile.get("style_refs", []):
-        if r["id"] == ref_id:
-            if png_bytes:
-                style_ref_path(pid, ref_id).write_bytes(png_bytes)
-            if info is not None:
-                r["info"] = info
-            if label:
-                r["label"] = label.strip()[:60]
-            # The thumbnail URL is keyed on this. Without it the browser keeps
-            # showing the previous crop and a successful re-pick looks ignored.
-            r["updated"] = _now()
-            save(profile)
-            return r
-    return None
+    check_id(ref_id, "style")
+    with profile_lock(pid):
+        profile = load(pid)
+        for r in profile.get("style_refs", []):
+            if r["id"] == ref_id:
+                if png_bytes:
+                    style_ref_path(pid, ref_id).write_bytes(png_bytes)
+                if info is not None:
+                    # Merge, so a score from the upload survives a re-crop.
+                    r["info"] = {**(r.get("info") or {}), **info}
+                if label:
+                    r["label"] = label.strip()[:60]
+                # The thumbnail URL is keyed on this. Without it the browser keeps
+                # showing the previous crop and a successful re-pick looks ignored.
+                r["updated"] = _now()
+                save(profile)
+                return r
+        return None
 
 
 def recompute_stats(profile):

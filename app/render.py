@@ -13,6 +13,7 @@ Naturalness comes from three cheap tricks, not from a model:
 import io
 import math
 import random
+import re
 
 import numpy as np
 from PIL import Image, ImageChops, ImageDraw
@@ -61,6 +62,72 @@ DEFAULTS = {
     "margin": 90,
     "seed": None,
 }
+
+
+# Allowed range for each numeric option. Values outside are clamped, not
+# refused, so a slider dragged too far still renders something sensible.
+OPTION_RANGES = {
+    "x_height": (8, 200),
+    "tracking": (-0.5, 2.0),
+    "word_space": (0.0, 5.0),
+    "line_height": (1.0, 6.0),
+    "jitter_baseline": (0.0, 1.0),
+    "jitter_rotation": (0.0, 30.0),
+    "jitter_scale": (0.0, 1.0),
+    "width": (200, 4000),
+    "margin": (0, 500),
+    "seed": (-2 ** 31, 2 ** 31 - 1),
+}
+INT_OPTIONS = {"width", "margin", "seed"}
+PAPER_NAMES = set(PAPER_COLORS) | {"transparent"}
+MAX_TEXT_CHARS = 20000        # one render; roughly a dozen pages of handwriting
+_INK_RE = re.compile(r"#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})")
+
+
+def sanitize_options(opts, strict=True):
+    """Range-check and coerce render options. Returns a new dict.
+
+    Only keys in DEFAULTS are kept. A value of None means "not set" and is
+    passed through. With strict=True a wrong type or an unknown paper/page/ink
+    raises ValueError (for requests); with strict=False the option falls back
+    to its default instead (for settings already stored on a profile).
+    """
+    out = {}
+    for key, val in (opts or {}).items():
+        if key not in DEFAULTS:
+            continue
+        try:
+            if val is None:
+                if strict:
+                    out[key] = None
+                else:
+                    out[key] = DEFAULTS[key]
+                continue
+            if key in OPTION_RANGES:
+                if isinstance(val, bool) or not isinstance(val, (int, float)):
+                    raise ValueError("%s must be a number" % key)
+                if isinstance(val, float) and not math.isfinite(val):
+                    raise ValueError("%s must be a finite number" % key)
+                lo, hi = OPTION_RANGES[key]
+                val = max(lo, min(hi, val))
+                if key in INT_OPTIONS:
+                    val = int(round(val))
+            elif key == "ink":
+                if not isinstance(val, str) or not _INK_RE.fullmatch(val.strip()):
+                    raise ValueError("ink must be a colour like #1a2b6d")
+                val = val.strip()
+            elif key == "paper":
+                if val not in PAPER_NAMES:
+                    raise ValueError("unknown paper %r" % (val,))
+            elif key == "page":
+                if val not in PAGE_PRESETS and val != "auto":
+                    raise ValueError("unknown page size %r" % (val,))
+            out[key] = val
+        except ValueError:
+            if strict:
+                raise
+            out[key] = DEFAULTS[key]
+    return out
 
 
 def _hex_to_rgb(s):
@@ -252,6 +319,7 @@ def render(profile, text, font_path=None, render_math=True, **overrides):
     opts = dict(DEFAULTS)
     opts.update({k: v for k, v in (profile.get("settings") or {}).items() if k in DEFAULTS})
     opts.update({k: v for k, v in overrides.items() if v is not None})
+    opts = {**opts, **sanitize_options(opts, strict=False)}     # never divide by a bad stored value
 
     unit = float(opts["x_height"])
     margin = int(opts["margin"])

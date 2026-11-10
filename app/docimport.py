@@ -7,8 +7,10 @@ list bullets and table rows as lines.
 """
 import io
 import re
+import zipfile
 
 MAX_CHARS = 700_000          # matches what the hosted tools accept
+MAX_DOCX_UNZIPPED = 100 * 1024 * 1024    # a small .docx can inflate enormously
 
 
 def _clean(text):
@@ -22,6 +24,14 @@ def _clean(text):
 
 def from_docx(data):
     import docx
+    try:
+        with zipfile.ZipFile(io.BytesIO(data)) as z:
+            total = sum(i.file_size for i in z.infolist())
+    except zipfile.BadZipFile:
+        raise ValueError("That is not a valid .docx file.")
+    if total > MAX_DOCX_UNZIPPED:
+        raise ValueError("That .docx expands to more than %d MB; it is too large "
+                         "to read safely." % (MAX_DOCX_UNZIPPED // (1024 * 1024)))
     doc = docx.Document(io.BytesIO(data))
     out = []
     for p in doc.paragraphs:

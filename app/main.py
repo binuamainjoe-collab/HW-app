@@ -5,10 +5,15 @@ characters -- '/', '?', '%' and '#' in a path segment would otherwise be
 mangled or rejected the moment punctuation glyphs were involved.
 """
 import base64
+import contextlib
 import io
 import json
+import math
+import os
 import shutil
+import time
 import uuid
+from pathlib import Path
 
 import numpy as np
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
@@ -20,7 +25,46 @@ from pydantic import BaseModel
 from . import (config, docimport, eruku, glyphs, mathcomposite, mathlayout,
                mathscan, profiles, render, sheet)
 
-app = FastAPI(title="Handwriting Studio", version="1.0")
+SCAN_MAX_AGE_S = 3600          # an unreviewed scan is dropped after an hour
+
+
+def remove_scan_dir(sdir):
+    """rmtree for a scan folder, refusing anything that is not a direct child
+    of SCANS_DIR. A '..' or a symlink must never be able to point this at data."""
+    root = config.SCANS_DIR.resolve()
+    target = Path(sdir).resolve()
+    if target == root or target.parent != root:
+        raise ValueError("refusing to remove %s: not inside the scans folder" % target)
+    shutil.rmtree(target, ignore_errors=True)
+
+
+def sweep_scans(max_age=SCAN_MAX_AGE_S, now=None):
+    """Remove scan folders older than `max_age` seconds. Returns how many."""
+    now = time.time() if now is None else now
+    removed = 0
+    try:
+        entries = list(config.SCANS_DIR.iterdir())
+    except OSError:
+        return 0
+    for d in entries:
+        try:
+            if d.is_symlink() or not d.is_dir():
+                continue
+            if now - d.stat().st_mtime > max_age:
+                remove_scan_dir(d)
+                removed += 1
+        except (OSError, ValueError):
+            continue
+    return removed
+
+
+@contextlib.asynccontextmanager
+async def lifespan(_app):
+    sweep_scans()
+    yield
+
+
+app = FastAPI(title="Handwriting Studio", version="1.0", lifespan=lifespan)
 app.mount("/static", StaticFiles(directory=str(config.WEB_DIR)), name="static")
 
 
@@ -37,6 +81,43 @@ async def no_store_static(request: Request, call_next):
     return response
 
 
+MAX_UPLOAD_BYTES = 25 * 1024 * 1024
+
+
+@app.middleware("http")
+async def cap_multipart(request: Request, call_next):
+    """Turn away an oversized upload by its declared length, before it is read."""
+    if request.method == "POST" and             request.headers.get("content-type", "").startswith("multipart/"):
+        try:
+            declared = int(request.headers.get("content-length", "0"))
+        except ValueError:
+            declared = 0
+        if declared > MAX_UPLOAD_BYTES + 256 * 1024:
+            return JSONResponse({"detail": "That upload is larger than %d MB."
+                                 % (MAX_UPLOAD_BYTES // (1024 * 1024))}, status_code=400)
+    return await call_next(request)
+
+
+@app.exception_handler(profiles.InvalidId)
+async def invalid_id_handler(request: Request, exc: profiles.InvalidId):
+    """An id this app could never have issued is simply not found."""
+    return JSONResponse({"detail": "Not found"}, status_code=404)
+
+
+async def read_upload(file, limit=MAX_UPLOAD_BYTES):
+    """Read an uploaded file, refusing anything over `limit` bytes with a 400."""
+    buf = bytearray()
+    while True:
+        chunk = await file.read(1024 * 1024)
+        if not chunk:
+            break
+        buf += chunk
+        if len(buf) > limit:
+            raise HTTPException(400, "That file is larger than %d MB. Please upload a "
+                                     "smaller one." % (limit // (1024 * 1024)))
+    return bytes(buf)
+
+
 # ------------------------------------------------------------------- helpers
 def hex_to_char(h):
     try:
@@ -51,14 +132,20 @@ def char_to_hex(ch):
 
 def get_profile(pid):
     try:
-        return profiles.load(pid)
+        p = profiles.load(pid)
     except KeyError:
-        raise HTTPException(404, "No such profile: %s" % pid)
+        raise HTTPException(404, "No such profile")
+    # A bad value stored earlier must not break every later render.
+    p["settings"] = render.sanitize_options(p["settings"], strict=False)
+    return p
 
 
 def decode_data_url(s):
     if not s:
         raise HTTPException(400, "Missing image data")
+    if len(s) > MAX_UPLOAD_BYTES * 4 // 3 + 1024:
+        raise HTTPException(400, "That image is larger than %d MB."
+                            % (MAX_UPLOAD_BYTES // (1024 * 1024)))
     if "," in s and s.strip().startswith("data:"):
         s = s.split(",", 1)[1]
     try:
@@ -151,13 +238,19 @@ def api_get(pid: str):
 
 @app.patch("/api/profiles/{pid}")
 def api_patch(pid: str, body: PatchProfile):
-    p = get_profile(pid)
-    if body.name:
-        p["name"] = body.name.strip()[:60] or p["name"]
+    incoming = {}
     if body.settings:
-        p["settings"].update({k: v for k, v in body.settings.items()
-                              if k in render.DEFAULTS})
-    return profile_public(profiles.save(p))
+        try:
+            incoming = {k: v for k, v in render.sanitize_options(body.settings).items()
+                        if v is not None}
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+    with profiles.profile_lock(pid):
+        p = get_profile(pid)
+        if body.name:
+            p["name"] = body.name.strip()[:60] or p["name"]
+        p["settings"].update(incoming)
+        return profile_public(profiles.save(p))
 
 
 @app.delete("/api/profiles/{pid}")
@@ -247,7 +340,7 @@ def api_sheet_png(page: int = 0):
 async def api_scan(pid: str, file: UploadFile = File(...)):
     """Read an uploaded sheet photo/PDF and stage the glyphs for review."""
     get_profile(pid)
-    data = await file.read()
+    data = await read_upload(file)
     if not data:
         raise HTTPException(400, "Empty upload")
     try:
@@ -256,7 +349,7 @@ async def api_scan(pid: str, file: UploadFile = File(...)):
         raise HTTPException(400, "Could not read that file: %s" % e)
 
     scan_id = uuid.uuid4().hex[:12]
-    sdir = config.SCANS_DIR / scan_id
+    sdir = config.SCANS_DIR / profiles.check_id(scan_id, "scan")
     sdir.mkdir(parents=True, exist_ok=True)
     items = []
     for i, r in enumerate(records):
@@ -295,11 +388,13 @@ class CommitBody(BaseModel):
 @app.post("/api/profiles/{pid}/scan/{scan_id}/commit")
 def api_scan_commit(pid: str, scan_id: str, body: CommitBody):
     get_profile(pid)
+    profiles.check_id(scan_id, "scan")
+    keys = [profiles.check_id(k, "scan_key") for k in body.accept]
     sdir = config.SCANS_DIR / scan_id
     if not sdir.exists():
         raise HTTPException(404, "That scan has expired -- please upload again.")
     added, cleared = 0, set()
-    for key in body.accept:
+    for key in keys:
         npy, js = sdir / ("%s.npy" % key), sdir / ("%s.json" % key)
         if not (npy.exists() and js.exists()):
             continue
@@ -318,7 +413,7 @@ def api_scan_commit(pid: str, scan_id: str, body: CommitBody):
         if profiles.add_sample(pid, ch, mask, baseline_y=float(info["ascent"]) * unit,
                                unit=unit, source="sheet"):
             added += 1
-    shutil.rmtree(sdir, ignore_errors=True)
+    remove_scan_dir(sdir)
     return {"imported": added, **profiles.coverage(get_profile(pid))}
 
 
@@ -420,18 +515,82 @@ def _hand_report(layouts, bank, provider=None):
                                  if k != "profile" for c in v)}
 
 
+MAX_LAYOUT_DIM = 6000        # px, width or height of one measured equation
+MAX_FONT_SIZE = 400
+MAX_GLYPHS = 4000            # per layout (also the cap for rules, boxes, stretches)
+MAX_LAYOUTS = 200            # per sheet
+MAX_COORD = 1_000_000
+
+
+def _debug_enabled():
+    return os.environ.get("HW_DEBUG") == "1"
+
+
+def _bad_layout(msg):
+    return HTTPException(400, msg)
+
+
+def _check_number(v, what, lo=-MAX_COORD, hi=MAX_COORD):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) \
+            or not math.isfinite(v) or not lo <= v <= hi:
+        raise _bad_layout("The equation layout has an invalid %s." % what)
+
+
+def _check_layout(l):
+    """Refuse a layout that would ask for an absurd canvas or font. Mutates `em`
+    into a sane range; everything else is rejected with a 400, not clamped."""
+    _check_number(l.width, "width", 0, MAX_LAYOUT_DIM)
+    _check_number(l.height, "height", 0, MAX_LAYOUT_DIM)
+    if not math.isfinite(l.em):
+        raise _bad_layout("The equation layout has an invalid em size.")
+    l.em = max(16.0, min(256.0, l.em))
+    for name in ("glyphs", "rules", "stretches", "boxes"):
+        items = getattr(l, name)
+        if len(items) > MAX_GLYPHS:
+            raise _bad_layout("That equation has too many parts (%d %s; the limit is %d)."
+                              % (len(items), name, MAX_GLYPHS))
+        for it in items:
+            if not isinstance(it, dict):
+                raise _bad_layout("The equation layout is malformed.")
+            for k, v in it.items():
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    _check_number(v, k)
+            if name == "glyphs":
+                if not isinstance(it.get("char"), str):
+                    raise _bad_layout("The equation layout is malformed.")
+                _check_number(it.get("fontSize"), "font size", 0, MAX_FONT_SIZE)
+                _check_number(it.get("x"), "x position")
+            elif name in ("stretches", "boxes"):
+                for k in ("x", "y", "w", "h"):
+                    _check_number(it.get(k), k)
+            else:
+                for k in ("x", "y", "w"):
+                    _check_number(it.get(k), k)
+            if name != "glyphs":
+                for k in ("w", "h"):
+                    if isinstance(it.get(k), (int, float)) and it[k] > MAX_LAYOUT_DIM:
+                        raise _bad_layout("A part of that equation is too large.")
+
+
 @app.post("/api/math/composite")
 def api_math_composite(body: KatexLayout):
     """Draw handwriting glyphs at the positions KaTeX computed."""
+    _check_layout(body)
     provider, bank = _math_provider(body.source, body.profile, body.hand_font)
     layout = body.model_dump()
-    img, report = mathcomposite.composite(layout, provider,
-                                          paper=(255, 255, 255),
-                                          scale=max(0.2, min(3.0, body.scale)))
+    scale = max(0.2, min(3.0, body.scale))
+    scale = max(0.2, min(scale, MAX_LAYOUT_DIM / max(1.0, body.width, body.height)))
+    try:
+        img, report = mathcomposite.composite(layout, provider,
+                                              paper=(255, 255, 255), scale=scale)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except (KeyError, TypeError):
+        raise HTTPException(400, "The equation layout is malformed.")
     report.update(_hand_report([layout], bank, provider))
     buf = io.BytesIO()
     img.save(buf, format="PNG")
-    if body.debug_save:
+    if body.debug_save and _debug_enabled():
         out = config.DATA_DIR / "_test_out"
         out.mkdir(parents=True, exist_ok=True)
         safe = "".join(c for c in body.debug_save if c.isalnum() or c in "-_")[:40]
@@ -461,14 +620,26 @@ def api_math_sheet(body: KatexSheet):
     "what will the page look like?", which is the only question that matters
     once the maths checks out.
     """
+    if len(body.layouts) > MAX_LAYOUTS:
+        raise HTTPException(400, "Too many equations for one sheet (%d; the limit is %d)."
+                            % (len(body.layouts), MAX_LAYOUTS))
+    for l in body.layouts:
+        _check_layout(l)
+    if not math.isfinite(body.em_px):
+        raise HTTPException(400, "Invalid em size.")
     provider, bank = _math_provider(body.source, body.profile, body.hand_font)
     layouts = [l.model_dump() for l in body.layouts]
-    pages, report = mathcomposite.compose_page(
-        layouts, provider, paper=body.paper, page=body.page, ink=body.ink,
-        em_px=max(16.0, min(120.0, body.em_px)), snap=body.snap)
+    try:
+        pages, report = mathcomposite.compose_page(
+            layouts, provider, paper=body.paper, page=body.page, ink=body.ink,
+            em_px=max(16.0, min(120.0, body.em_px)), snap=body.snap)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
+    except (KeyError, TypeError):
+        raise HTTPException(400, "The equation layout is malformed.")
     report.update(_hand_report(layouts, bank, provider))
     blobs = [render.to_png(p) for p in pages]
-    if body.debug_save:
+    if body.debug_save and _debug_enabled():
         out = config.DATA_DIR / "_test_out"
         out.mkdir(parents=True, exist_ok=True)
         safe = "".join(c for c in body.debug_save if c.isalnum() or c in "-_")[:40]
@@ -514,7 +685,7 @@ def api_math_scan(body: MathScan):
 @app.post("/api/import")
 async def api_import(file: UploadFile = File(...)):
     """Extract plain text from .txt/.md/.docx/.pdf so it can be handwritten."""
-    data = await file.read()
+    data = await read_upload(file)
     try:
         text, meta = docimport.extract(data, file.filename or "")
     except ValueError as e:
@@ -528,6 +699,19 @@ async def api_import(file: UploadFile = File(...)):
 @app.get("/api/eruku/status")
 def api_eruku_status():
     return eruku.status()
+
+
+def _score_info(img):
+    """verdict/score/summary for a prepared style image, the same trio the
+    upload route stores. Empty if the analyser cannot read it, so a caller
+    merging this into stored info keeps what was there rather than zeroing it."""
+    try:
+        analysis = eruku.analyse_style(img)
+        return {"verdict": analysis["verdict"],
+                "score": eruku.score_style(analysis),
+                "summary": analysis["summary"]}
+    except Exception:
+        return {}
 
 
 def _analysis_payload(source):
@@ -551,11 +735,11 @@ def _analysis_payload(source):
 @app.post("/api/eruku/analyse")
 async def api_eruku_analyse(file: UploadFile = File(...)):
     """Run an image through every Eruku style check without storing anything."""
-    data = await file.read()
+    data = await read_upload(file)
     if not data:
         raise HTTPException(400, "That file was empty.")
     try:
-        pages = sheet.load_pages(data, file.filename or "")
+        pages = sheet.load_pages(data, file.filename or "", max_pages=1)
         import cv2
         source = Image.fromarray(cv2.cvtColor(pages[0], cv2.COLOR_BGR2RGB))
     except Exception as e:
@@ -606,6 +790,7 @@ def api_style_autofix(pid: str, ref_id: str, body: AutoFix):
         info["source_size"] = list(source.size)
         info["autofixed"] = True
         info["handwriting_altered"] = r["handwriting_altered"]
+        info.update(_score_info(r["strip"]))
         profiles.update_style_ref(pid, ref_id, png_bytes=buf.getvalue(), info=info)
         payload["applied"] = True
     return payload
@@ -643,11 +828,11 @@ async def api_add_style(pid: str, file: UploadFile = File(...),
     than refusing the file and leaving you with nothing to look at.
     """
     get_profile(pid)
-    data = await file.read()
+    data = await read_upload(file)
     if not data:
         raise HTTPException(400, "That file was empty.")
     try:
-        pages = sheet.load_pages(data, file.filename or "")
+        pages = sheet.load_pages(data, file.filename or "", max_pages=1)
         import cv2
         rgb = cv2.cvtColor(pages[0], cv2.COLOR_BGR2RGB)
         source = Image.fromarray(rgb)
@@ -764,6 +949,7 @@ def api_style_pick_line(pid: str, ref_id: str, body: PickLine):
                                          pick=body.index)
     buf = io.BytesIO()
     prepared.save(buf, format="PNG")
+    info.update(_score_info(prepared))
     ref = profiles.update_style_ref(pid, ref_id, png_bytes=buf.getvalue(), info=info)
     if ref is None:
         raise HTTPException(404, "No such style reference")
@@ -834,12 +1020,22 @@ class RenderBody(BaseModel):
 @app.post("/api/profiles/{pid}/render")
 def api_render(pid: str, body: RenderBody):
     p = get_profile(pid)
+    if len(body.text) > render.MAX_TEXT_CHARS:
+        raise HTTPException(400, "That text is %d characters; one render takes at most "
+                                 "%d. Please split it into parts and render each."
+                                 % (len(body.text), render.MAX_TEXT_CHARS))
     opts = body.model_dump(exclude={"text", "format", "save_settings", "engine",
                                     "style_ref", "use_transcription", "job"})
+    try:
+        opts = render.sanitize_options(opts)
+    except ValueError as e:
+        raise HTTPException(400, str(e))
     if body.save_settings:
-        p["settings"].update({k: v for k, v in opts.items()
-                              if v is not None and k in render.DEFAULTS})
-        profiles.save(p)
+        with profiles.profile_lock(pid):
+            p = get_profile(pid)
+            p["settings"].update({k: v for k, v in opts.items()
+                                  if v is not None and k in render.DEFAULTS})
+            profiles.save(p)
 
     extra = {}
     if body.engine == "eruku":
@@ -905,11 +1101,11 @@ async def api_analyse(file: UploadFile = File(...)):
     OCR and gets it wrong often enough to poison a profile. What it does measure
     is reliable -- slant, pen width, letter size and spacing.
     """
-    data = await file.read()
+    data = await read_upload(file)
     if not data:
         raise HTTPException(400, "Empty upload")
     try:
-        pages = sheet.load_pages(data, file.filename or "")
+        pages = sheet.load_pages(data, file.filename or "", max_pages=1)
     except Exception as e:
         raise HTTPException(400, "Could not read that file: %s" % e)
 

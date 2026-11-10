@@ -13,6 +13,8 @@ const S = {
   charIndex: 0,
   strokes: [],       // [[{x,y,p}...], ...] normalised 0..1
   scan: null,
+  refChoice: {},    // profile id -> style image the user picked by hand
+  lastRender: null,  // what the Generate preview currently shows
 };
 
 const $ = (id) => document.getElementById(id);
@@ -28,20 +30,78 @@ function msg(node, text, kind) {
   node.className = "msg" + (kind ? " " + kind : "");
 }
 
+const NO_PROFILE = "Create or choose a profile on the Profiles tab first.";
+const ERUKU_NEEDS_PHOTO = "Eruku needs one photo of your handwriting first — add it on the Eruku tab.";
+
+/* Run a button's action once at a time and show any failure next to it. */
+async function guarded(btn, node, fn) {
+  if (btn.disabled) return;
+  btn.disabled = true;
+  msg(node, "");
+  try { await fn(); }
+  catch (err) { msg(node, err.message || "Something went wrong. Please try again.", "err"); }
+  finally { btn.disabled = false; }
+}
+
+/* The style image with the highest score: the one Eruku uses by default. */
+function bestRef(refs) {
+  let best = null;
+  refs.forEach((r) => {
+    const s = (r.info || {}).score || 0;
+    if (!best || s > ((best.info || {}).score || 0)) best = r;
+  });
+  return best;
+}
+
+/* The style image chosen for generating (the Style box on the Generate tab). */
+function currentStyleRef() {
+  const refs = (S.profile && S.profile.style_refs) || [];
+  const id = $("cStyleRef").value;
+  return refs.find((r) => r.id === id) || bestRef(refs);
+}
+
+/* Run fn on the picked file, then clear the input so the same file can be
+   picked again. */
+function onPick(id, fn) {
+  $(id).onchange = async (e) => {
+    const input = e.target;
+    const file = input.files[0];
+    try { if (file) await fn(file); }
+    finally { input.value = ""; }
+  };
+}
+
+function apiError(res, body) {
+  if (body && typeof body.error === "string" && body.error) return body.error;
+  const d = body && body.detail;
+  if (typeof d === "string" && d) return d;
+  if (Array.isArray(d) || (d && typeof d === "object")) {
+    return "Some of the information sent was not valid. Please check it and try again.";
+  }
+  if (res.status === 404) return "That could not be found. It may have been deleted.";
+  if (res.status >= 500) return "Something went wrong inside the app. Please try again, and restart it if this keeps happening.";
+  return res.statusText || "That did not work. Please try again.";
+}
+
 async function api(path, opts = {}) {
   const o = Object.assign({ headers: {} }, opts);
   if (o.body && !(o.body instanceof FormData)) {
     o.headers["Content-Type"] = "application/json";
     o.body = JSON.stringify(o.body);
   }
-  const res = await fetch(path, o);
+  let res;
+  try {
+    res = await fetch(path, o);
+  } catch (e) {
+    throw new Error("Cannot reach Handwriting Studio. Check that it is still running and that this device is on the same wifi.");
+  }
   const type = res.headers.get("content-type") || "";
   if (!res.ok) {
-    let detail = res.statusText;
+    let body = null;
     if (type.includes("json")) {
-      try { detail = (await res.json()).error || detail; } catch (e) { /* keep statusText */ }
+      try { body = await res.json(); } catch (e) { /* use the status text */ }
     }
-    throw new Error(detail);
+    throw new Error(apiError(res, body));
   }
   if (type.includes("json")) return res.json();
   return res.blob();
@@ -73,20 +133,41 @@ async function loadProfiles(selectId) {
   const want = selectId || localStorage.getItem("hwProfile");
   const pick = S.profiles.find((p) => p.id === want) || S.profiles[0];
   if (pick) { sel.value = pick.id; await setProfile(pick.id); }
-  else { S.profile = null; }
+  else { clearActiveProfile(); }
+  renderProfileList();
+}
+
+function resetGenerate() {
+  msg($("genMsg"), "");
+  const box = $("genPreview");
+  box.innerHTML = "";
+  box.appendChild(el("p", "muted", "Press Generate."));
+  S.lastRender = null;
+}
+
+/* No active profile: drop it and redraw everything that showed it. */
+function clearActiveProfile() {
+  const had = !!S.profile;
+  S.profile = null;
+  if (had) resetGenerate();
+  renderStyleRefs();
+  syncEngine();
   renderProfileList();
 }
 
 async function setProfile(pid) {
-  if (!pid) { S.profile = null; return; }
+  if (!pid) { clearActiveProfile(); return; }
+  const prevId = S.profile ? S.profile.id : null;
   const got = await api("/api/profiles/" + encodeURIComponent(pid));
   // Guard the shape: an empty id would redirect to the LIST endpoint and
   // quietly install an array as the active profile, after which every later
   // request goes to /api/profiles/undefined/... with a confusing error.
   if (!got || typeof got !== "object" || !got.id) {
-    S.profile = null;
+    clearActiveProfile();
     throw new Error("That profile could not be loaded — it may have been deleted.");
   }
+  // A different profile means the old message and preview no longer apply.
+  if (prevId !== got.id) resetGenerate();
   S.profile = got;
   localStorage.setItem("hwProfile", pid);
   applySettings(S.profile.settings);
@@ -95,8 +176,17 @@ async function setProfile(pid) {
   renderProfileList();
 }
 
+/* Reload the active profile from the server and redraw what depends on it. */
+async function refreshProfile() {
+  if (!S.profile || !S.profile.id) return;
+  await setProfile(S.profile.id);
+}
+
 $("profileSelect").addEventListener("change", (e) => {
-  setProfile(e.target.value).catch((err) => alert(err.message));
+  setProfile(e.target.value).catch((err) => {
+    if (S.profile) $("profileSelect").value = S.profile.id;
+    alert(err.message);
+  });
 });
 
 function renderProfileList() {
@@ -117,40 +207,48 @@ function renderProfileList() {
     row.appendChild(left);
 
     const acts = el("div", "row");
+    const msgBox = $("profileMsg");
     const use = el("button", null, "Use");
-    use.onclick = async () => { $("profileSelect").value = p.id; await setProfile(p.id); };
+    use.onclick = () => guarded(use, msgBox, async () => {
+      $("profileSelect").value = p.id;
+      try { await setProfile(p.id); }
+      catch (err) {
+        if (S.profile) $("profileSelect").value = S.profile.id;
+        throw err;
+      }
+    });
     const ren = el("button", null, "Rename");
-    ren.onclick = async () => {
+    ren.onclick = () => guarded(ren, msgBox, async () => {
       const name = prompt("New name", p.name);
-      if (!name) return;
-      await api("/api/profiles/" + p.id, { method: "PATCH", body: { name } });
-      await loadProfiles(p.id);
-    };
+      if (!name || !name.trim()) return;
+      await api("/api/profiles/" + p.id, { method: "PATCH", body: { name: name.trim() } });
+      await loadProfiles(S.profile ? S.profile.id : p.id);
+    });
     const del = el("button", "danger", "Delete");
-    del.onclick = async () => {
+    del.onclick = () => guarded(del, msgBox, async () => {
       if (!confirm(`Delete "${p.name}" and all its glyphs? This cannot be undone.`)) return;
       await api("/api/profiles/" + p.id, { method: "DELETE" });
       localStorage.removeItem("hwProfile");
       await loadProfiles();
-    };
+    });
     acts.append(use, ren, del);
     row.appendChild(acts);
     left.style.cursor = "pointer";
     left.onclick = async () => {
       try {
         ppOpen(await api("/api/profiles/" + p.id));
-      } catch (err) { alert(err.message); }
+      } catch (err) { msg($("profileMsg"), err.message, "err"); }
     };
     box.appendChild(row);
   });
 }
 
-$("createProfile").onclick = async () => {
+$("createProfile").onclick = () => guarded($("createProfile"), $("createMsg"), async () => {
   const name = $("newProfileName").value.trim() || "Untitled";
   const p = await api("/api/profiles", { method: "POST", body: { name } });
   $("newProfileName").value = "";
   await loadProfiles(p.id);
-};
+});
 
 
 /* -------------------------------------------------- profile detail panel */
@@ -158,6 +256,11 @@ let PP_PROFILE = null;
 
 function ppOpen(p) {
   PP_PROFILE = p;
+  // Writing started for one profile must never be submitted to another.
+  BOARD_STROKES = [];
+  boardDrawing = null;
+  msg($("boardMsg"), "");
+  msg($("ppMsg"), "");
   $("ppName").textContent = p.name;
   $("profilePanel").classList.remove("hidden");
   ppShow("images");
@@ -195,20 +298,17 @@ function ppRenderImages() {
       "No style images yet. Upload one on the Eruku tab, or use the Whiteboard."));
     return;
   }
-  // Generation uses the best-scoring image, so mark which one that is.
-  let best = null;
-  refs.forEach((r) => {
-    const s = (r.info || {}).score || 0;
-    if (!best || s > ((best.info || {}).score || 0)) best = r;
-  });
+  // Generation starts from the best-scoring image, so mark which one that is.
+  const best = bestRef(refs);
+  const prof = PP_PROFILE;
   refs.forEach((r) => {
     const info = r.info || {};
     const row = el("div", "style-row" + (r === best ? " best" : ""));
     const img = new Image();
-    img.src = `/api/profiles/${PP_PROFILE.id}/style/${r.id}.png?t=${encodeURIComponent(r.updated || r.added || "")}`;
+    img.src = `/api/profiles/${prof.id}/style/${r.id}.png?t=${encodeURIComponent(r.updated || r.added || "")}`;
     img.alt = r.label;
     img.style.cursor = r.has_source ? "zoom-in" : "default";
-    img.onclick = () => { S.profile = PP_PROFILE; openStyleViewer(r); };
+    img.onclick = () => openStyleViewer(r, prof);
     row.appendChild(img);
 
     const meta = el("div", "meta");
@@ -225,12 +325,12 @@ function ppRenderImages() {
       row.appendChild(el("span", "badge " + info.verdict, info.verdict));
     }
     const del = el("button", "danger", "Delete");
-    del.onclick = async () => {
-      await api(`/api/profiles/${PP_PROFILE.id}/style/${r.id}`, { method: "DELETE" });
-      PP_PROFILE = await api("/api/profiles/" + PP_PROFILE.id);
+    del.onclick = () => guarded(del, $("ppMsg"), async () => {
+      await api(`/api/profiles/${prof.id}/style/${r.id}`, { method: "DELETE" });
+      PP_PROFILE = await api("/api/profiles/" + prof.id);
       ppRenderImages();
-      if (S.profile && S.profile.id === PP_PROFILE.id) await refreshProfile();
-    };
+      if (S.profile && S.profile.id === prof.id) await refreshProfile();
+    });
     row.appendChild(del);
     box.appendChild(row);
   });
@@ -264,6 +364,29 @@ function sizeBoard() {
 }
 window.addEventListener("resize", () => { if (PP_PROFILE) sizeBoard(); });
 
+/* Strokes are stored as fractions (0..1) of the board, so a resize or a
+   tablet rotation scales the writing instead of shifting or cropping it. */
+function paintStrokes(ctx, w, h, pen) {
+  ctx.strokeStyle = "#14203c";
+  ctx.fillStyle = "#14203c";
+  ctx.lineWidth = pen;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  BOARD_STROKES.forEach((st) => {
+    if (!st.length) return;
+    if (st.length === 1) {
+      ctx.beginPath();
+      ctx.arc(st[0].x * w, st[0].y * h, pen / 2, 0, 6.29);
+      ctx.fill();
+      return;
+    }
+    ctx.beginPath();
+    ctx.moveTo(st[0].x * w, st[0].y * h);
+    for (let i = 1; i < st.length; i++) ctx.lineTo(st[i].x * w, st[i].y * h);
+    ctx.stroke();
+  });
+}
+
 function drawBoard() {
   const { lineHeight, pen } = boardMetrics();
   bctx.fillStyle = "#ffffff";
@@ -277,32 +400,15 @@ function drawBoard() {
     bctx.lineTo(board.width * 0.98, y);
     bctx.stroke();
   }
-  bctx.strokeStyle = "#14203c";
-  bctx.lineWidth = pen;
-  bctx.lineCap = "round";
-  bctx.lineJoin = "round";
-  BOARD_STROKES.forEach((st) => {
-    if (st.length < 2) {
-      if (st.length === 1) {
-        bctx.beginPath();
-        bctx.arc(st[0].x, st[0].y, pen / 2, 0, 6.29);
-        bctx.fillStyle = "#14203c";
-        bctx.fill();
-      }
-      return;
-    }
-    bctx.beginPath();
-    bctx.moveTo(st[0].x, st[0].y);
-    for (let i = 1; i < st.length; i++) bctx.lineTo(st[i].x, st[i].y);
-    bctx.stroke();
-  });
+  paintStrokes(bctx, board.width, board.height, pen);
 }
 
 function boardPoint(e) {
   const r = board.getBoundingClientRect();
+  const clamp = (v) => Math.min(1, Math.max(0, v));
   return {
-    x: (e.clientX - r.left) * (board.width / r.width),
-    y: (e.clientY - r.top) * (board.height / r.height),
+    x: clamp((e.clientX - r.left) / (r.width || 1)),
+    y: clamp((e.clientY - r.top) / (r.height || 1)),
   };
 }
 
@@ -325,10 +431,13 @@ $("boardClear").onclick = () => { BOARD_STROKES = []; drawBoard(); msg($("boardM
 
 $("boardSubmit").onclick = async () => {
   if (!PP_PROFILE) return;
+  const btn = $("boardSubmit");
+  if (btn.disabled) return;
   if (!BOARD_STROKES.length) {
     msg($("boardMsg"), "Write something on the board first.", "err");
     return;
   }
+  const pid = PP_PROFILE.id;
   // Render the ink WITHOUT the ruled guides, so the rules never become "ink".
   const out = document.createElement("canvas");
   out.width = board.width;
@@ -336,42 +445,30 @@ $("boardSubmit").onclick = async () => {
   const octx = out.getContext("2d");
   octx.fillStyle = "#ffffff";
   octx.fillRect(0, 0, out.width, out.height);
-  const { pen } = boardMetrics();
-  octx.strokeStyle = "#14203c";
-  octx.fillStyle = "#14203c";
-  octx.lineWidth = pen;
-  octx.lineCap = "round";
-  octx.lineJoin = "round";
-  BOARD_STROKES.forEach((st) => {
-    if (st.length === 1) {
-      octx.beginPath();
-      octx.arc(st[0].x, st[0].y, pen / 2, 0, 6.29);
-      octx.fill();
-      return;
-    }
-    octx.beginPath();
-    octx.moveTo(st[0].x, st[0].y);
-    for (let i = 1; i < st.length; i++) octx.lineTo(st[i].x, st[i].y);
-    octx.stroke();
-  });
+  paintStrokes(octx, out.width, out.height, boardMetrics().pen);
 
+  btn.disabled = true;
   msg($("boardMsg"), "Joining the lines and saving…", "busy");
   try {
-    const r = await api(`/api/profiles/${PP_PROFILE.id}/style/whiteboard`, {
+    const r = await api(`/api/profiles/${pid}/style/whiteboard`, {
       method: "POST",
       body: { png: out.toDataURL("image/png"), label: "Whiteboard " + new Date().toLocaleDateString() },
     });
     msg($("boardMsg"),
         `Saved — ${r.lines_joined} line(s) joined into one ${r.size[0]}x${r.size[1]} sample, score ${r.score}.`,
         "ok");
-    BOARD_STROKES = [];
-    drawBoard();
-    PP_PROFILE = await api("/api/profiles/" + PP_PROFILE.id);
-    ppRenderImages();
-    ppShow("images");
-    if (S.profile && S.profile.id === PP_PROFILE.id) await refreshProfile();
+    if (PP_PROFILE && PP_PROFILE.id === pid) {
+      BOARD_STROKES = [];
+      drawBoard();
+      PP_PROFILE = await api("/api/profiles/" + pid);
+      ppRenderImages();
+      ppShow("images");
+    }
+    if (S.profile && S.profile.id === pid) await refreshProfile();
   } catch (err) {
     msg($("boardMsg"), err.message, "err");
+  } finally {
+    btn.disabled = false;
   }
 };
 
@@ -413,32 +510,41 @@ function renderStyleRefs() {
   const refs = (S.profile && S.profile.style_refs) || [];
   const sel = $("cStyleRef");
   if (sel) sel.innerHTML = "";
-  if (!refs.length) {
-    box.appendChild(el("p", "muted", "None yet. Upload a photo of one handwritten line, or build one from letters you have already captured."));
-    if (sel) sel.appendChild(el("option", null, "none"));
+  if (!S.profile || !refs.length) {
+    box.appendChild(el("p", "muted", S.profile
+      ? "None yet. Upload a photo of one handwritten line, or build one from letters you have already captured."
+      : NO_PROFILE));
+    if (sel) {
+      const none = el("option", null, "none");
+      none.value = "";
+      sel.appendChild(none);
+    }
     return;
   }
+  // Start from the best-scoring image unless the user picked another by hand.
+  const chosen = refs.find((r) => r.id === S.refChoice[S.profile.id]) || bestRef(refs);
+  const prof = S.profile;
   refs.forEach((r) => {
     const row = el("div", "style-row");
     const img = new Image();
-    img.src = `/api/profiles/${S.profile.id}/style/${r.id}.png?t=${encodeURIComponent(r.updated || r.added || "")}`;
+    img.src = `/api/profiles/${prof.id}/style/${r.id}.png?t=${encodeURIComponent(r.updated || r.added || "")}`;
     img.alt = r.label;
     img.title = "Open the image you uploaded";
     img.style.cursor = r.has_source ? "zoom-in" : "default";
-    img.onclick = () => openStyleViewer(r);
+    img.onclick = () => openStyleViewer(r, prof);
     row.appendChild(img);
     const meta = el("div", "meta");
     meta.appendChild(el("b", null, r.label));
     meta.appendChild(el("div", "muted small", r.transcription ? ('"' + r.transcription.slice(0, 60) + '"') : "no transcription"));
     row.appendChild(meta);
     const view = el("button", null, "View / change line");
-    view.onclick = () => openStyleViewer(r);
+    view.onclick = () => openStyleViewer(r, prof);
     row.appendChild(view);
     const del = el("button", "danger", "Delete");
-    del.onclick = async () => {
-      await api(`/api/profiles/${S.profile.id}/style/${r.id}`, { method: "DELETE" });
+    del.onclick = () => guarded(del, $("styleMsg"), async () => {
+      await api(`/api/profiles/${prof.id}/style/${r.id}`, { method: "DELETE" });
       await refreshProfile();
-    };
+    });
     row.appendChild(del);
     box.appendChild(row);
     if (sel) {
@@ -447,10 +553,15 @@ function renderStyleRefs() {
       sel.appendChild(o);
     }
   });
+  if (sel) sel.value = chosen.id;
 }
 
+$("cStyleRef").addEventListener("change", () => {
+  if (S.profile && $("cStyleRef").value) S.refChoice[S.profile.id] = $("cStyleRef").value;
+});
+
 async function uploadStyle(file) {
-  if (!S.profile || !S.profile.id) { msg($("styleMsg"), "Select a profile first.", "err"); return; }
+  if (!S.profile || !S.profile.id) { msg($("styleMsg"), NO_PROFILE, "err"); return; }
   msg($("styleMsg"), "Preparing style reference…", "busy");
   try {
     const fd = new FormData();
@@ -470,15 +581,13 @@ async function uploadStyle(file) {
     try {
       renderAnalysis(await api(`/api/profiles/${S.profile.id}/style/${r.ref.id}/analysis`));
     } catch (_) { /* analysis is advisory; never block the upload */ }
-    if (r.warning) openStyleViewer(r.ref);
-    await refreshProfile();
+    if (r.warning) openStyleViewer(r.ref, S.profile);
   } catch (err) {
     msg($("styleMsg"), err.message, "err");
   }
 }
-$("styleFile").onchange = (e) => e.target.files[0] && uploadStyle(e.target.files[0]);
-$("styleCamera").onchange = (e) => e.target.files[0] && uploadStyle(e.target.files[0]);
-
+onPick("styleFile", uploadStyle);
+onPick("styleCamera", uploadStyle);
 
 
 
@@ -546,9 +655,7 @@ $("genText").addEventListener("input", () => {
 });
 
 /* --------------------------------------------------- document import */
-$("importFile").onchange = async (e) => {
-  const file = e.target.files[0];
-  if (!file) return;
+async function importDocument(file) {
   $("importMsg").textContent = "Reading " + file.name + "…";
   try {
     const fd = new FormData();
@@ -562,7 +669,8 @@ $("importFile").onchange = async (e) => {
   } catch (err) {
     $("importMsg").textContent = err.message;
   }
-};
+}
+onPick("importFile", importDocument);
 
 /* ------------------------------------------------------------- analyser */
 function fmt(id, v) {
@@ -670,18 +778,41 @@ function renderFix(f) {
 }
 
 $("anFix").onclick = async () => {
-  const refs = (S.profile && S.profile.style_refs) || [];
-  if (!refs.length) { msg($("anMsg"), "No style reference saved yet — upload one first.", "err"); return; }
+  const btn = $("anFix");
+  if (btn.disabled) return;
+  const ref = currentStyleRef();
+  if (!S.profile || !ref) { msg($("anMsg"), "No style reference saved yet — upload one first.", "err"); return; }
+  const pid = S.profile.id;
+  const url = `/api/profiles/${pid}/style/${ref.id}/autofix`;
   const verify = $("anVerify").checked;
-  msg($("anMsg"), verify ? "Fixing, then spending one render to check it…" : "Fixing…", "busy");
+  const allow = $("anWeight").checked;
+  btn.disabled = true;
   try {
-    const f = await api(`/api/profiles/${S.profile.id}/style/${refs[0].id}/autofix`,
-      { method: "POST", body: { allow_weight_change: $("anWeight").checked, verify, apply: true } });
+    msg($("anMsg"), verify ? "Fixing, then spending one render to check it…" : "Fixing…", "busy");
+    // First only show what would change; nothing is saved yet.
+    const f = await api(url, { method: "POST", body: { allow_weight_change: allow, verify, apply: false } });
     renderFix(f);
+    if (!f.steps.length) {
+      msg($("anMsg"), `Nothing needed changing in "${ref.label}" — it was left as it is.`, "ok");
+      return;
+    }
+    msg($("anMsg"), "Here is what would change. Nothing has been saved yet.", "busy");
+    // Let the preview paint before the question appears over it.
+    await new Promise((done) => setTimeout(done, 80));
+    const warn = f.handwriting_altered
+      ? " This also changes the stroke weight, so the writing will not be exactly as you wrote it." : "";
+    if (!confirm(`Replace "${ref.label}" with the fixed version shown on the page?${warn} The old version cannot be brought back.`)) {
+      msg($("anMsg"), "Nothing was saved. The reference was left as it is.", "ok");
+      return;
+    }
+    msg($("anMsg"), "Saving the repaired reference…", "busy");
+    const g = await api(url, { method: "POST", body: { allow_weight_change: allow, verify: false, apply: true } });
     await refreshProfile();
-    msg($("anMsg"), f.applied ? "Saved the repaired reference." : "Preview only.", "ok");
+    msg($("anMsg"), g.applied ? `Saved the repaired version of "${ref.label}".` : "Nothing was saved.", g.applied ? "ok" : "err");
   } catch (err) {
     msg($("anMsg"), err.message, "err");
+  } finally {
+    btn.disabled = false;
   }
 };
 
@@ -697,16 +828,16 @@ async function analyseUpload(file) {
     msg($("anMsg"), err.message, "err");
   }
 }
-$("anFile").onchange = (e) => e.target.files[0] && analyseUpload(e.target.files[0]);
+onPick("anFile", analyseUpload);
 
 $("anStored").onclick = async () => {
-  const refs = (S.profile && S.profile.style_refs) || [];
-  if (!refs.length) { msg($("anMsg"), "No style reference saved yet — upload one first.", "err"); return; }
+  const ref = currentStyleRef();
+  if (!S.profile || !ref) { msg($("anMsg"), "No style reference saved yet — upload one first.", "err"); return; }
   msg($("anMsg"), "Analysing the saved reference…", "busy");
   try {
-    const a = await api(`/api/profiles/${S.profile.id}/style/${refs[0].id}/analysis`);
+    const a = await api(`/api/profiles/${S.profile.id}/style/${ref.id}/analysis`);
     renderAnalysis(a);
-    msg($("anMsg"), `Analysed "${refs[0].label}".`, a.verdict === "fail" ? "err" : "ok");
+    msg($("anMsg"), `Analysed "${ref.label}".`, a.verdict === "fail" ? "err" : "ok");
   } catch (err) {
     msg($("anMsg"), err.message, "err");
   }
@@ -714,8 +845,9 @@ $("anStored").onclick = async () => {
 
 /* ------------------------------------------------ style reference viewer */
 let SV_REF = null;
+let SV_PROFILE = null;   // the profile the open image belongs to
 
-function svClose() { $("styleViewer").classList.add("hidden"); SV_REF = null; }
+function svClose() { $("styleViewer").classList.add("hidden"); SV_REF = null; SV_PROFILE = null; }
 $("svClose").onclick = svClose;
 $("styleViewer").addEventListener("click", (e) => { if (e.target.id === "styleViewer") svClose(); });
 document.addEventListener("keydown", (e) => { if (e.key === "Escape") svClose(); });
@@ -744,9 +876,26 @@ function svDrawBoxes(info) {
 
 function svRender(ref) {
   const info = ref.info || {};
-  const pid = S.profile.id;
+  const pid = SV_PROFILE.id;
+  const img = $("svImg");
+  msg($("svMsg"), "");
   $("svTitle").textContent = ref.label;
   $("svStrip").src = `/api/profiles/${pid}/style/${ref.id}.png?t=${Date.now()}`;
+  $("svLines").innerHTML = "";
+  $("svBoxes").innerHTML = "";
+
+  if (!ref.has_source) {
+    img.onload = null;
+    img.removeAttribute("src");
+    img.classList.add("hidden");
+    $("svHint").textContent = "";
+    msg($("svMsg"),
+        "The original photo was not kept for this image, so it cannot be shown or re-cropped. "
+        + "Upload the photo again to see it and choose a different line.", "err");
+    return;
+  }
+  img.classList.remove("hidden");
+
   const bits = [];
   if (info.inverted) bits.push("light writing on dark paper, inverted");
   if (info.lines_found) bits.push(`${info.lines_found} block(s) detected`);
@@ -756,7 +905,6 @@ function svRender(ref) {
       ? " — click a box or a button below to use a different line." : "");
 
   const rowBox = $("svLines");
-  rowBox.innerHTML = "";
   ((info.candidates) || []).forEach((c) => {
     const b = el("button", info.line_used === c.index + 1 ? "primary" : null,
                  `Line ${c.index + 1}${c.looks_like_writing ? "" : " (picture?)"}`);
@@ -764,31 +912,34 @@ function svRender(ref) {
     rowBox.appendChild(b);
   });
 
-  const img = $("svImg");
   img.onload = () => svDrawBoxes(info);
   img.src = `/api/profiles/${pid}/style/${ref.id}/source.png?t=${Date.now()}`;
   if (img.complete) svDrawBoxes(info);
 }
 
 async function svPick(index) {
-  if (!SV_REF) return;
+  if (!SV_REF || !SV_PROFILE) return;
+  const prof = SV_PROFILE;
   try {
-    const r = await api(`/api/profiles/${S.profile.id}/style/${SV_REF.id}/line`,
+    const r = await api(`/api/profiles/${prof.id}/style/${SV_REF.id}/line`,
                         { method: "POST", body: { index } });
-    SV_REF = r.ref;
-    svRender(r.ref);
-    await refreshProfile();
+    if (SV_PROFILE === prof) { SV_REF = r.ref; svRender(r.ref); }
+    // Keep both the profile panel and the active profile in step.
+    if (PP_PROFILE && PP_PROFILE.id === prof.id) {
+      PP_PROFILE = await api("/api/profiles/" + prof.id);
+      ppRenderImages();
+    }
+    if (S.profile && S.profile.id === prof.id) await refreshProfile();
   } catch (err) {
-    $("svHint").textContent = err.message;
+    msg($("svMsg"), err.message, "err");
   }
 }
 
-function openStyleViewer(ref) {
-  if (!ref.has_source) {
-    msg($("styleMsg"), "This reference was saved before originals were kept — re-upload it to view and re-crop.", "err");
-    return;
-  }
+function openStyleViewer(ref, profile) {
+  const prof = profile || S.profile;
+  if (!prof) return;
   SV_REF = ref;
+  SV_PROFILE = prof;
   $("styleViewer").classList.remove("hidden");
   svRender(ref);
 }
@@ -921,20 +1072,40 @@ function genOpts(format) {
   return o;
 }
 
+/* Only one render at a time: a second GPU job would make Stop cancel the
+   wrong one and hide the other's progress panel. */
+let RENDERING = false;
+function setRenderBusy(busy) {
+  RENDERING = busy;
+  ["btnGenerate", "btnShuffle", "btnPng", "btnPdf"].forEach((id) => { $(id).disabled = busy; });
+}
+
+/* Everything that changes what a render looks like, for "is the preview
+   still current" checks. */
+function renderSig(opts) {
+  return JSON.stringify(Object.assign({}, opts, { job: undefined, format: undefined, save_settings: undefined }));
+}
+
 async function generate() {
-  if (!S.profile) { msg($("genMsg"), "Select a profile first.", "err"); return; }
-  const opts = genOpts("json");
-  if (opts.engine === "eruku") {
-    msg($("genMsg"), "Generating with Eruku…", "busy");
-    eaStart(opts.job);
-  } else {
-    msg($("genMsg"), "Rendering…", "busy");
-  }
+  if (RENDERING) return;
+  if (!S.profile) { msg($("genMsg"), NO_PROFILE, "err"); return; }
+  const pid = S.profile.id;
+  setRenderBusy(true);
   try {
-    const r = await api(`/api/profiles/${S.profile.id}/render`, { method: "POST", body: opts });
+    const opts = genOpts("json");
+    if (opts.engine === "eruku") {
+      msg($("genMsg"), "Generating with Eruku…", "busy");
+      eaStart(opts.job);
+    } else {
+      msg($("genMsg"), "Rendering…", "busy");
+    }
+    const r = await api(`/api/profiles/${pid}/render`, { method: "POST", body: opts });
+    // The profile was switched while this was rendering: drop the result.
+    if (!S.profile || S.profile.id !== pid) return;
     const box = $("genPreview");
     box.innerHTML = "";
     r.previews.forEach((src) => { const i = new Image(); i.src = src; box.appendChild(i); });
+    S.lastRender = { pid, sig: renderSig(opts), previews: r.previews.slice(), pageCount: r.page_count };
     let note = `${r.lines} lines, ${r.page_count} page${r.page_count > 1 ? "s" : ""}`;
     if (r.page_count > r.previews.length) note += ` (showing first ${r.previews.length})`;
     let bad = false;
@@ -961,44 +1132,93 @@ async function generate() {
     msg($("genMsg"), err.message, "err");
   } finally {
     eaStop();
+    setRenderBusy(false);
   }
 }
 
 function syncEngine() {
-  const eruku = $("cEngine").value === "eruku";
-  $("erukuRow").classList.toggle("hidden", !eruku);
+  $("erukuRow").classList.toggle("hidden", $("cEngine").value !== "eruku");
   const refs = (S.profile && S.profile.style_refs) || [];
-  const engine = $("cEngine").value;
-  if (engine === "eruku" && !refs.length) {
-    msg($("genMsg"), "Eruku needs one photo of your handwriting first — add it on the Eruku tab.", "err");
-
-  }
+  const warn = !S.profile ? NO_PROFILE
+    : ($("cEngine").value === "eruku" && !refs.length ? ERUKU_NEEDS_PHOTO : "");
+  const box = $("genMsg");
+  if (warn) msg(box, warn, "err");
+  // Clear our own warning once it no longer applies, but nothing else.
+  else if (box.textContent === NO_PROFILE || box.textContent === ERUKU_NEEDS_PHOTO) msg(box, "");
 }
 $("cEngine").addEventListener("change", syncEngine);
 
 $("btnGenerate").onclick = generate;
-$("btnShuffle").onclick = () => { S.seed = Math.floor(Math.random() * 1e6); generate(); };
+$("btnShuffle").onclick = () => {
+  if (RENDERING) return;
+  S.seed = Math.floor(Math.random() * 1e6);
+  generate();
+};
 
-async function download(format) {
-  if (!S.profile) { msg($("genMsg"), "Select a profile first.", "err"); return; }
-  msg($("genMsg"), "Preparing " + format.toUpperCase() + "…", "busy");
+function saveUrl(url, filename) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+/* PNG: save the pages already shown in the preview, with no new render. */
+function downloadPng() {
+  if (RENDERING) return;
+  if (!S.profile) { msg($("genMsg"), NO_PROFILE, "err"); return; }
+  const last = S.lastRender;
+  if (!last || last.pid !== S.profile.id || !last.previews.length) {
+    msg($("genMsg"), "Nothing to save yet. Press Generate first, then download.", "err");
+    return;
+  }
+  if (last.sig !== renderSig(genOpts("png"))) {
+    msg($("genMsg"), "The text or settings have changed since the preview was made. Press Generate again, then download.", "err");
+    return;
+  }
+  const n = last.previews.length;
+  if (last.pageCount > n) {
+    msg($("genMsg"), `The preview only shows the first ${n} of ${last.pageCount} pages. Use Download PDF to get every page.`, "err");
+    return;
+  }
+  const names = last.previews.map((_, i) =>
+    n === 1 ? "handwriting.png" : `handwriting-page-${i + 1}-of-${n}.png`);
+  // Spaced out a little so the browser does not drop the later files.
+  last.previews.forEach((src, i) => setTimeout(() => saveUrl(src, names[i]), i * 300));
+  msg($("genMsg"), n === 1
+    ? "Saved 1 file: handwriting.png."
+    : `Saved ${n} files, one per page: ${names[0]} to ${names[n - 1]}. If your browser asks, allow multiple downloads.`, "ok");
+}
+
+/* PDF: built by the server, with the same progress panel and Stop button. */
+async function downloadPdf() {
+  if (RENDERING) return;
+  if (!S.profile) { msg($("genMsg"), NO_PROFILE, "err"); return; }
+  const pid = S.profile.id;
+  setRenderBusy(true);
   try {
-    const blob = await api(`/api/profiles/${S.profile.id}/render`, { method: "POST", body: genOpts(format) });
+    const opts = genOpts("pdf");
+    if (opts.engine === "eruku") {
+      msg($("genMsg"), "Preparing the PDF with Eruku…", "busy");
+      eaStart(opts.job);
+    } else {
+      msg($("genMsg"), "Preparing the PDF…", "busy");
+    }
+    const blob = await api(`/api/profiles/${pid}/render`, { method: "POST", body: opts });
     const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = "handwriting." + format;
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
+    saveUrl(url, "handwriting.pdf");
     setTimeout(() => URL.revokeObjectURL(url), 30000);
-    msg($("genMsg"), "Downloaded.", "ok");
+    msg($("genMsg"), "Saved 1 file: handwriting.pdf.", "ok");
   } catch (err) {
     msg($("genMsg"), err.message, "err");
+  } finally {
+    eaStop();
+    setRenderBusy(false);
   }
 }
-$("btnPng").onclick = () => download("png");
-$("btnPdf").onclick = () => download("pdf");
+$("btnPng").onclick = downloadPng;
+$("btnPdf").onclick = downloadPdf;
 
 
 /* ------------------------------------------------------------- math tab */
@@ -1259,27 +1479,30 @@ $("mathSymbols").onclick = async () => {
 /* --------------------------------------- uploading from the profile panel */
 async function ppUploadFile(file) {
   if (!PP_PROFILE) return;
+  const pid = PP_PROFILE.id;
   msg($("ppMsg"), "Checking the image against the Eruku requirements…", "busy");
   try {
     const fd = new FormData();
     fd.append("file", file);
     fd.append("label", file.name.replace(/\.[^.]+$/, "").slice(0, 60));
-    const r = await api(`/api/profiles/${PP_PROFILE.id}/style`, { method: "POST", body: fd });
+    const r = await api(`/api/profiles/${pid}/style`, { method: "POST", body: fd });
     msg($("ppMsg"),
         `Saved "${r.ref.label}" — ${r.verdict}, score ${r.score}.`
         + (r.warning ? " " + r.warning : ""),
         r.verdict === "warn" ? "err" : "ok");
-    PP_PROFILE = await api("/api/profiles/" + PP_PROFILE.id);
-    ppRenderImages();
-    if (S.profile && S.profile.id === PP_PROFILE.id) await refreshProfile();
+    if (PP_PROFILE && PP_PROFILE.id === pid) {
+      PP_PROFILE = await api("/api/profiles/" + pid);
+      ppRenderImages();
+    }
+    if (S.profile && S.profile.id === pid) await refreshProfile();
   } catch (err) {
     // A failing image is refused by the server, so say why rather than
     // silently storing something that could only ever render badly.
     msg($("ppMsg"), err.message, "err");
   }
 }
-$("ppUpload").onchange = (e) => e.target.files[0] && ppUploadFile(e.target.files[0]);
-$("ppCamera").onchange = (e) => e.target.files[0] && ppUploadFile(e.target.files[0]);
+onPick("ppUpload", ppUploadFile);
+onPick("ppCamera", ppUploadFile);
 
 /* ------------------------------------------------------------------ boot */
 (async function boot() {
@@ -1287,4 +1510,4 @@ $("ppCamera").onchange = (e) => e.target.files[0] && ppUploadFile(e.target.files
   syncOutputs();
   renderErukuStatus();
   await loadProfiles();
-})().catch((e) => alert("Could not start: " + e.message));
+})().catch((e) => alert("Handwriting Studio could not start. " + e.message));

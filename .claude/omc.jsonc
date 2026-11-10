@@ -1,0 +1,35 @@
+{
+  // Model routing for this project, tuned to spend credits carefully.
+  //
+  // This codebase is small (a FastAPI app, about 4k lines of Python and
+  // 1.5k of JavaScript), so nothing here needs Opus-level planning. OMC pins
+  // seven agents to Opus by default; they are moved down to Sonnet, and the
+  // purely mechanical ones to Haiku. Raise a single agent back up by editing
+  // its line, or pass `model` on one call when a task really needs it.
+  "agents": {
+    // Haiku: lookups, prose, and commits. No design judgement involved.
+    "explore": { "model": "haiku" },
+    "writer": { "model": "haiku" },
+    "gitMaster": { "model": "haiku" },
+
+    // Sonnet: everything that writes, fixes, tests or checks code.
+    "executor": { "model": "sonnet" },
+    "debugger": { "model": "sonnet" },
+    "designer": { "model": "sonnet" },
+    "testEngineer": { "model": "sonnet" },
+    "verifier": { "model": "sonnet" },
+    "qaTester": { "model": "sonnet" },
+    "tracer": { "model": "sonnet" },
+    "scientist": { "model": "sonnet" },
+    "documentSpecialist": { "model": "sonnet" },
+
+    // Sonnet instead of the Opus default: review and planning roles.
+    "codeReviewer": { "model": "sonnet" },
+    "codeSimplifier": { "model": "sonnet" },
+    "securityReviewer": { "model": "sonnet" },
+    "critic": { "model": "sonnet" },
+    "analyst": { "model": "sonnet" },
+    "planner": { "model": "sonnet" },
+    "architect": { "model": "sonnet" }
+  }
+}

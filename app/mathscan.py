@@ -9,6 +9,7 @@ The point is that a wrong equation must never be produced silently. A missing
 letter in prose is obvious; a dropped minus sign in an eigenvalue problem is
 not.
 """
+import bisect
 import re
 
 from . import mathtex
@@ -37,24 +38,44 @@ KNOWN = (set(mathtex.GREEK) | set(mathtex.SYMBOLS) | set(mathtex.BIG_OPS)
             "Bigl", "Bigr", "over", "mathstrut", "strut", "notag", "nonumber"})
 
 
-def find_segments(text):
-    """Locate every maths span, without overlaps."""
-    spans, taken = [], []
+MAX_SEGMENTS_FOUND = 2000      # stop collecting here; callers use far fewer
+MAX_SCAN_CHARS = 100_000       # scan() refuses longer text rather than hang
 
-    def free(a, b):
-        return all(b <= s or a >= e for s, e in taken)
 
-    for mode, pat, dollars in SEGMENT_PATTERNS:
-        for m in pat.finditer(text or ""):
-            if free(m.start(), m.end()):
-                taken.append((m.start(), m.end()))
-                spans.append({"start": m.start(), "end": m.end(), "dollars": dollars,
-                              "latex": m.group(1).strip(), "display": mode == "display"})
-    for m in BARE_ENV.finditer(text or ""):
-        if free(m.start(), m.end()):
-            taken.append((m.start(), m.end()))
-            spans.append({"start": m.start(), "end": m.end(), "dollars": 0,
-                          "latex": m.group(0).strip(), "display": True})
+def find_segments(text, limit=MAX_SEGMENTS_FOUND):
+    """Locate every maths span, without overlaps. Stops after `limit` spans.
+
+    Taken spans never overlap each other, so their starts and ends are both in
+    sorted order, and a new span can only collide with its two neighbours. That
+    makes each overlap test a binary search instead of a scan of every span.
+    """
+    text = text or ""
+    spans = []
+    starts, ends = [], []          # parallel, sorted, of the spans taken so far
+
+    def take(a, b):
+        i = bisect.bisect_right(starts, a)
+        if i > 0 and ends[i - 1] > a:
+            return False           # the span before it runs into this one
+        if i < len(starts) and starts[i] < b:
+            return False           # this one runs into the span after it
+        starts.insert(i, a)
+        ends.insert(i, b)
+        return True
+
+    def matches():
+        for mode, pat, dollars in SEGMENT_PATTERNS:
+            for m in pat.finditer(text):
+                yield m, mode == "display", dollars, m.group(1).strip()
+        for m in BARE_ENV.finditer(text):
+            yield m, True, 0, m.group(0).strip()
+
+    for m, display, dollars, latex in matches():
+        if len(spans) >= limit:
+            break
+        if take(m.start(), m.end()):
+            spans.append({"start": m.start(), "end": m.end(), "dollars": dollars,
+                          "latex": latex, "display": display})
     spans.sort(key=lambda s: s["start"])
     return spans
 
@@ -96,6 +117,16 @@ def scan(text, bank=None, validate=True):
     engine that will actually lay it out, or the two disagree -- KaTeX accepts
     a great deal that the hand-written parser never learned.
     """
+    if len(text or "") > MAX_SCAN_CHARS:
+        return {
+            "count": 0, "segments": [], "ok": False,
+            "display_count": 0, "inline_count": 0,
+            "problems": [{"kind": "too_long", "where": "in the text",
+                          "detail": "The text is %d characters; the maths check "
+                                    "handles at most %d. Split it into parts."
+                                    % (len(text), MAX_SCAN_CHARS),
+                          "latex": ""}],
+        }
     segments = find_segments(text)
     problems, detail = [], []
 
