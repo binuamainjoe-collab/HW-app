@@ -8,3 +8,4 @@ data/_test_profile_id
 
 .env
 *.log
+.omc/
