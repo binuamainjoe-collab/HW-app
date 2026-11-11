@@ -48,7 +48,7 @@ render time, instead of every letter being centred in a box.
 
 Paste text that contains LaTeX into the Generate tab. The browser finds each equation, checks it with KaTeX and measures it. The handwriting model (Eruku) writes the prose, and each equation is drawn at KaTeX's positions in a handwriting font, on the same page.
 
-Display equations (`$$...$$`, `\[...\]`, or a bare `\begin{...}` environment) get a row of their own, centred. Inline equations (`$...$`, `\(...\)`) stay in the sentence. The line's prose is generated once, then cut at the measured gap between two words, and the equation is set into that gap on the writing's baseline.
+Display equations (`$$...$$`, `\[...\]`, or a bare `\begin{...}` environment) get a row of their own, centred. Inline equations (`$...$`, `\(...\)`) stay in the sentence. The paragraph's prose is generated without the equation, as units, and cut into words; the equation is flowed in among the words at its position, on the writing's baseline.
 
 An equation that KaTeX rejects is left as typed and flagged before generating, so a wrong formula is never written out silently.
 
@@ -193,9 +193,9 @@ Restart the terminal afterwards. Get a token at
   output that comes back faint-but-real is lifted rather than discarded — a
   genuinely empty render is still rejected.
 - **Short lines smear.** Anything under roughly 15 characters can come back as
-  an unreadable blob — a lone "Eruku" did exactly that. Two defences: wrapping
-  avoids orphaning a tiny line (it prefers one slightly-too-long line, which is
-  then scaled to fit, over two short ones), and a second check measures
+  an unreadable blob — a lone "Eruku" did exactly that. Two defences: the text
+  is cut into units that are never shorter than 18 characters unless the whole
+  paragraph is, and a second check measures
   horizontal ink runs to catch a smear that slips through. Clean lines run 6–11,
   a short-but-legible one 17, the blob 30.
 - Passing the style transcription *caused* that degenerate echo in testing,
@@ -204,7 +204,7 @@ Restart the terminal afterwards. Get a token at
   the checkbox is there if you want to experiment.
 - Style images are normalised to the single 64 px line the model expects.
 - Results are cached on disk, so re-rendering the same text costs no quota.
-- Multi-line text is one call per line, capped at `ERUKU_MAX_LINES` (default 12)
+- Text is one call per unit of about 30-45 characters, capped at `ERUKU_MAX_LINES` (default 30, about one A4 page of text at the default size). What the cap leaves out is counted and reported: the number of words and equations not written
   to protect your quota. Set it higher if you have PRO.
 
 Environment: `ERUKU_BACKEND` (`auto` | `local` | `space`), `ERUKU_DTYPE`
@@ -547,9 +547,11 @@ Controls worth knowing:
 
 Each handwriting style has its own natural width. The app used to assume 15.5 px per character, but one real style measured about 27. Lines were generated too wide and then shrunk to about 60% to fit, so the writing came out much smaller than the size you chose.
 
-The app now learns the width of each style image from lines that finished well: the median of the last 12, stored in `data/eruku_cache/calibration.json`. It wraps with that figure. The first render with a new style writes one short probe line to measure it.
+The app learns the width of each style image from lines that finished well: the median of the last 12, stored in `data/eruku_cache/calibration.json`. It uses that figure to size the generation limit for a line, and the letter height recorded beside it to size equations.
 
-**Tidying.** The model leaves words two to three letter heights apart and lets them drift up and down. When a line is placed on the page it is cut into words at the measured gaps, each word is moved onto the line's common baseline, and the words are re-joined about one letter height apart (a gap that was already tighter is left alone). The cached strip stays the model's raw output. Tidied lines are about 83% as wide as raw ones, so the style also records that ratio (`-tidy` entries in the same file) and the wrap uses it. Every row is placed by its baseline, so all lines sit on the same rule, and every row has its paper tone removed so no line shows as a tinted box.
+**Units and word flow.** The text is cut into generation units of roughly 30 to 45 characters, ending at sentence ends where it can, from the text alone: the page size and text size are not involved. Each unit is generated once, tidied and cut into word images. The words are then placed by their real widths into rows no wider than the page, so rows come out full, and changing the page or the text size re-flows the same words with no new generation. What an edit costs: units before the edited sentence keep their text and stay cached, except that a paragraph's last fragment under 18 characters is joined to the unit before it (so editing that fragment regenerates that unit too). Short sentences are gathered into one unit, so an edit in one regenerates the units of those short sentences and of the sentence they are gathered with; a long sentence is cut greedily, so changing one of its words can change the units from there to its end. Units after the edited sentence are not affected. A unit that comes out much wider per character than the style's usual is written once more and the closer of the two is kept. Text that could not be cut into words and has an equation inside is written again as separate runs so the equation can sit between them. Each unit is scaled to the median letter height of the render and a fainter unit is darkened (a darker one is never lightened), so a unit boundary in the middle of a row does not show. The render also returns a word map: for every word its text, unit, page, row and pixel box.
+
+**Tidying.** The model leaves words two to three letter heights apart and lets them drift up and down. When a unit is generated it is cut into words at the measured gaps, each word is moved onto the unit's common baseline, and the words are re-joined about one letter height apart (a gap that was already tighter is left alone). The cached strip stays the model's raw output. Every row is placed by its baseline, so all lines sit on the same rule, and every word has its paper tone removed so no line shows as a tinted box.
 
 Because sizes are now honest, the default text size went from 34 to 22 (x-height in pixels at 150 dpi). Existing profiles that still had the old default were moved to 22 once.
 

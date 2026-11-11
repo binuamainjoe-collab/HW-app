@@ -244,27 +244,32 @@ def main():
         rep = eruku.inspect_output(Image.open(short_ok), "Hello there")
         check("short but legible line NOT rejected", rep["ok"], str(rep))
 
-    print("\n3. Text wrapping")
-    lines = eruku.wrap_text("one two three four five six seven eight nine ten", 20)
-    check("wraps to the character budget", all(len(l) <= 20 for l in lines),
-          "%d lines: %r" % (len(lines), lines))
-    check("blank lines preserved", eruku.wrap_text("a\n\nb", 40) == ["a", "", "b"],
-          repr(eruku.wrap_text("a\n\nb", 40)))
+    print("\n3. Generation units")
+    para = ("Here is one sentence of fine length. A second one follows it, "
+            "and it runs on for a good while longer. Short end.").split()
+    us = eruku.split_units(para)
+    check("units are 18-62 characters and rejoin to the words",
+          all(eruku.MIN_CHARS <= len(u) <= eruku.UNIT_MAX + eruku.MIN_CHARS for u in us)
+          and " ".join(us).split() == para, repr(us))
+    check("a unit ends at a sentence end once it is long enough",
+          us[0].endswith("length."), repr(us))
+    check("split is a pure function of the words", eruku.split_units(para) == us)
+    check("a short paragraph stays one unit",
+          eruku.split_units("Hello there".split()) == ["Hello there"])
+    check("no words, no units", eruku.split_units([]) == [])
+    tail = eruku.split_units("alpha bravo charlie delta echo foxtrot golf hotel india ok".split())
+    check("a short tail is evened out with the unit before it",
+          len(tail) == 2 and all(len(u) >= eruku.MIN_CHARS for u in tail), repr(tail))
+    check("a short sentence at the end is merged, not left alone",
+          eruku.split_units("Here is a fine long opening sentence for us. Ok.".split())
+          == ["Here is a fine long opening sentence for us. Ok."])
+    fw = ["x" * 50, "ok."] + "Another sentence here that is long enough to stand alone.".split()
+    fu = eruku.split_units(fw)
+    check("a short unit in the middle is merged forward, the unit before it keeps its text",
+          fu[0] == "x" * 50 and fu[1].startswith("ok. Another") and " ".join(fu).split() == fw
+          and eruku.split_units(fw) == fu, repr(fu))
     check("a single over-long word is not dropped",
-          "supercalifragilistic" in " ".join(eruku.wrap_text("supercalifragilistic", 5)))
-    # Short lines smear, so a slight overflow beats orphaning a tiny one.
-    check("tiny orphan line is merged away",
-          eruku.wrap_text("Handwriting Studio runs Eruku", 28) == ["Handwriting Studio runs Eruku"],
-          repr(eruku.wrap_text("Handwriting Studio runs Eruku", 28)))
-    check("when it cannot merge, it maximises the shorter line",
-          min(len(l) for l in eruku.wrap_text("Handwriting Studio runs Eruku", 23)) >= 11,
-          repr(eruku.wrap_text("Handwriting Studio runs Eruku", 23)))
-    check("no orphan shorter than the smear floor",
-          all(len(l) >= eruku.MIN_CHARS for l in eruku.wrap_text("Hello this is my own handwriting", 28)),
-          repr(eruku.wrap_text("Hello this is my own handwriting", 28)))
-    check("no orphan under a third of the width",
-          all(len(l) >= 20 * 0.35 for l in eruku.wrap_text("alpha beta gamma delta eps", 20) if l),
-          repr(eruku.wrap_text("alpha beta gamma delta eps", 20)))
+          eruku.split_units(["supercalifragilisticexpialidocious"]) == ["supercalifragilisticexpialidocious"])
 
     print("\n4. Page composition (cache-seeded, no network)")
     prof = profiles.create("Eruku Compose Test")
@@ -482,17 +487,6 @@ def main():
           eruku.max_tokens_for("x" * 43, 40.0) > eruku.max_tokens_for("x" * 43)
           and eruku.max_tokens_for("x" * 43, 27.0) >= 149 * 1.3
           and eruku.max_tokens_for("x" * 43, 5.0) == eruku.max_tokens_for("x" * 43))
-    wide = eruku._wrap_for("one two three four five six seven eight nine ten eleven twelve",
-                           1060, 1.7, 27.0)
-    narrow = eruku._wrap_for("one two three four five six seven eight nine ten eleven twelve",
-                             1060, 1.7, None)
-    check("a wide calibrated style wraps to shorter lines",
-          max(map(len, wide)) < max(map(len, narrow)), "%r vs %r" % (wide, narrow))
-    check("calibrated lines fit the page without shrinking below 0.85",
-          all(len(l) * 27.0 * 1.7 <= 1060 / 0.85 for l in wide), repr(wide))
-    check("probe is a few words, at least MIN_CHARS",
-          len(eruku._probe_text(["The morning train was late again so I"])) >= eruku.MIN_CHARS
-          and eruku._probe_text(["short"]) is None)
 
     print("\n6e. Word gaps in a strip (synthetic, no GPU)")
 
@@ -605,14 +599,13 @@ def main():
           same is src and not ninfo["tidied"] and ninfo["reason"], str(ninfo))
     check("tidy: paper colour kept", out.getpixel((2, 2)) == BG
           and out.getpixel((out.width - 2, 60)) == BG, str(out.getpixel((2, 2))))
-    al = eruku._strip_alpha(out, out.width, out.height, clean=True)
-    a_np = np.asarray(al)
+    a_np = (eruku._unit_alpha(out) * 255).astype(np.uint8)
     bgpx = (np.asarray(out) == np.array(BG)).all(axis=2)
     check("clean alpha is zero on the background", int(a_np[bgpx].max()) == 0,
           str(int(a_np[bgpx].max())))
     check("clean alpha keeps the ink", int(a_np.max()) == 255)
 
-    print("\n6g. Pages: one clean row per line, on the same baseline")
+    print("\n6g. Pages: flowed rows, on the same baseline")
     tmpd = Path(tempfile.mkdtemp(dir=str(OUT)))
     old_calib, old_gen = eruku.CALIB_PATH, eruku.generate_line
     eruku.CALIB_PATH = tmpd / "calibration.json"

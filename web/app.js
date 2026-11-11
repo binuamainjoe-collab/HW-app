@@ -483,11 +483,11 @@ function renderErukuStatus() {
     ? [["Backend", "local GPU", "no token, no quota"],
        ["GPU", e.gpu || "none detected", e.vram_gb ? e.vram_gb + " GB VRAM" : "torch " + (e.torch || "?")],
        ["Weights", e.weights_present ? "ready" : "not downloaded", e.weights_present ? "cached locally" : "~3 GB on first use"],
-       ["Max lines", e.max_lines, "per render"]]
+       ["Max pieces of writing", e.max_lines, "per render"]]
     : [["Backend", "hosted Space", e.space],
        ["Client", e.installed ? "installed" : "missing", "gradio_client"],
        ["HF token", e.has_token ? "set" : "not set", e.has_token ? "full quota" : "limited quota"],
-       ["Max lines", e.max_lines, "per render"]];
+       ["Max pieces of writing", e.max_lines, "per render"]];
   tiles.forEach(([k, v, note]) => {
     const st = el("div", "stat");
     st.appendChild(el("b", null, String(v)));
@@ -1028,7 +1028,7 @@ const EA_STAGES = {
   compose:  { on: ["ea-dec", "ea-eog"],
               text: "EOG reached — decoding the latents into an image and laying out the page." },
   done:      { on: ["ea-dec"], text: "Finished." },
-  cancelled: { on: [], text: "Stopped. Keeping the lines that finished." },
+  cancelled: { on: [], text: "Stopped. Keeping the pieces of writing that finished." },
 };
 let EA_TIMER = null;
 let EA_JOB = null;
@@ -1195,33 +1195,50 @@ async function generate() {
     box.innerHTML = "";
     r.previews.forEach((src) => { const i = new Image(); i.src = src; box.appendChild(i); });
     S.lastRender = { pid, sig: renderSig(opts), previews: r.previews.slice(), pageCount: r.page_count };
-    let note = `${r.lines} lines, ${r.page_count} page${r.page_count > 1 ? "s" : ""}`;
+    const rowWord = r.engine === "eruku" ? "row" : "line";
+    let note = `${r.lines} ${rowWord}${r.lines === 1 ? "" : "s"} on ${r.page_count} page${r.page_count > 1 ? "s" : ""}`;
     if (r.page_count > r.previews.length) note += ` (showing first ${r.previews.length})`;
     let bad = false;
     if (r.engine === "eruku") {
       note += ` · ${r.seconds}s`;
-      if (r.cached_lines) note += ` (${r.cached_lines} from cache)`;
+      if (r.cached_lines) note += ` (${r.cached_lines} of ${r.units_done} pieces of writing were reused from memory)`;
+      const notWritten = () => ` ${r.words_dropped} more word${r.words_dropped === 1 ? "" : "s"}`
+        + ` and ${r.equations_dropped} equation${r.equations_dropped === 1 ? "" : "s"} were not written.`;
       if (r.cancelled) {
-        note += ` · you pressed Stop, so the page shows the ${r.lines} line(s) that had finished`;
+        note += ` · you pressed Stop, so the page stops after ${r.words_placed} words;` + notWritten();
         bad = true;
       }
-      if (r.truncated) { note += ` · truncated to the line limit`; bad = true; }
+      if (r.truncated) {
+        note += ` · the page stops after ${r.words_placed} words because one render has a limit;`
+             + notWritten() + ` Split the text into smaller parts.`;
+        bad = true;
+      }
+      if (r.whole_units) {
+        note += ` · ${r.whole_units} piece(s) of writing could not be split into words, so an equation inside`
+             + ` ${r.whole_units === 1 ? "it was" : "them was"} placed after the piece instead of inside it. Check the page.`;
+        bad = true;
+      }
       if (r.failed_lines) {
-        const reps = (r.reports || []).filter((x) => !x.ok);
+        const reps = (r.reports || []).filter((x) => !x.ok && !x.run);
+        const uncut = reps.filter((x) => x.reason === "uncut");
         const isStopped = (x) => x.stopped === "token_cap" || x.stopped === "time_limit";
         const stopped = reps.filter(isStopped);
-        const other = reps.filter((x) => !isStopped(x));
+        const other = reps.filter((x) => !isStopped(x) && x.reason !== "uncut");
+        if (uncut.length) {
+          note += ` · ${uncut.length} piece(s) of writing came out fine but could not be placed on the page,`
+               + ` so they were left blank. Try rewording them.`;
+        }
         if (stopped.length) {
-          note += ` · ${stopped.length} line(s) were left blank because the model could not finish`
+          note += ` · ${stopped.length} piece(s) of writing were left blank because the model could not finish`
                + ` writing them${stopped.some((x) => x.stopped === "time_limit") ? " in time" : ""}.`
-               + ` Try rewording those lines, or make them a bit longer.`;
+               + ` Try rewording that text, or make it a bit longer.`;
         }
         if (other.length) {
           const why = other.map((x) =>
             x.smeared ? "came out as an unreadable smear"
             : x.px_per_char > 40 ? "ran far past the text"
             : x.ink < 0.01 ? "came out blank" : "was cut short");
-          note += ` · ${other.length} line(s) rejected: ${[...new Set(why)].join(", ")}.`
+          note += ` · ${other.length} piece(s) of writing rejected: ${[...new Set(why)].join(", ")}.`
                + ` Usually the style reference — check the strip on the Eruku tab is one clear line of your handwriting.`;
         }
         bad = true;

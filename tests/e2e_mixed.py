@@ -1,4 +1,4 @@
-"""One real mixed page on the GPU: Eruku prose with KaTeX equations between.
+"""One real mixed page on the GPU: Eruku prose with KaTeX equations flowed in.
 
     python tests/e2e_mixed.py [out_name]
 
@@ -38,8 +38,12 @@ def main():
     print("seconds %.1f  failed %d  cancelled %s" % (time.time() - t0, r["failed"],
                                                    r["cancelled"]))
     for rep in r["reports"]:
-        print("  gen %-60r %.1fs cached=%s ok=%s" % (rep.get("text"), rep.get("seconds", 0),
+        print("  unit %-60r %.1fs cached=%s ok=%s" % (rep.get("text"), rep.get("seconds", 0),
                                                     rep.get("cached"), rep["ok"]))
+    print("rows %d  words %d  units %d" % (r["lines"], len(r["words"]), len(r["reports"])))
+    for w in r["words"][:60]:
+        print("  word %2d %-12r unit %d row %d box %s" % (w["index"], w["text"], w["unit"],
+                                                          w["row"], w["box"]))
     print("math", r["math"])
     print("page", path, r["pages"][0].size)
 

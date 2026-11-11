@@ -10,8 +10,9 @@ Everything learned from probing the live Space is encoded below:
 
 * The endpoint is /generate_handwriting(style_image: filepath, style_text: str,
   gen_text: str) and returns (image_path, status_string).
-* Output is a single ~64px-tall strip. Multi-line text means one call per line,
-  composed onto a page here.
+* Output is a single ~64px-tall strip. The text is cut into line-sized units,
+  one call per unit; the units are cut into words and the words flowed onto
+  pages here (see split_units and render).
 * Healthy output runs ~15-16 px per character. A degenerate run balloons to
   100+ px/char, echoing the style text and fading out -- so output is checked
   before it is ever shown.
@@ -50,7 +51,8 @@ CACHE_DIR.mkdir(parents=True, exist_ok=True)
 STRIP_H = 64                # height the model emits
 XHEIGHT_IN_STRIP = 20.0     # approx x-height within that strip, for scaling
 PX_PER_CHAR = 15.5          # measured on healthy output
-MAX_LINES = int(os.environ.get("ERUKU_MAX_LINES", "12"))
+# Units per render (about one full A4 page of text at the default size).
+MAX_LINES = int(os.environ.get("ERUKU_MAX_LINES", "30"))
 MIN_CHARS = 18              # below this the model tends to smear a line
 
 # Generation bounds. The model emits one token per 8 px of strip width
@@ -91,16 +93,6 @@ _sweep_state = {"done": False, "writes": 0}
 CALIB_KEEP = 12                 # observations kept per style (median of these)
 CALIB_STYLES = 200              # styles remembered in the file
 CALIB_RANGE = (8.0, 45.0)       # observations outside this are not trusted
-# Below 1.0 on purpose: wrap as if lines were 5% narrower than measured.
-# Tidied widths vary about +-6% line to line, so wrapping exactly at the
-# measured median left a 44-character sentence one character short of fitting
-# whenever the median drifted up a little. A row that comes out too wide is
-# shrunk to fit, and a shrink under about 10% is invisible.
-WRAP_HEADROOM = 0.95
-TIDY_SUFFIX = "-tidy"           # calibration key: tidied width / raw width of good lines
-TIDY_RANGE = (0.5, 1.05)        # ratios outside this are not trusted
-TIDY_DEFAULT_RATIO = 0.83       # until a style has recorded one: median of 12 real lines (0.75-0.87)
-CALIB_SLACK = 1.10              # _rebalance may overshoot a calibrated line by this
 CALIB_PATH = CACHE_DIR / "calibration.json"
 _calib_lock = threading.Lock()
 
@@ -295,9 +287,48 @@ def _resolve_dtype(vram_gb):
     return "float32" if vram_gb >= 4.0 else "float16"
 
 
+_full_speed_done = False
+
+
+def _full_speed():
+    """Ask Windows not to power-throttle THIS process. Once, best effort.
+
+    Generation is one small GPU operation after another -- about 770 per token
+    -- so its speed is set by how fast a single CPU core can issue them, not by
+    the GPU (which sits at 30-50%). The server runs without a window, and
+    Windows 11 treats such a process as background work: it is throttled and
+    tends to land on the slow efficiency cores. Measured on an i7-13700HX:
+    0.18 s per token throttled, 0.08 s per token after opting out -- the same
+    line in 10 s instead of 23 s. This changes nothing outside this process.
+    """
+    global _full_speed_done
+    if _full_speed_done or os.name != "nt":
+        return
+    _full_speed_done = True
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class _Throttle(ctypes.Structure):
+            _fields_ = [("Version", wintypes.ULONG), ("ControlMask", wintypes.ULONG),
+                        ("StateMask", wintypes.ULONG)]
+
+        k = ctypes.windll.kernel32
+        k.GetCurrentProcess.restype = wintypes.HANDLE
+        k.SetProcessInformation.argtypes = [wintypes.HANDLE, ctypes.c_int,
+                                            ctypes.c_void_p, wintypes.DWORD]
+        # ProcessPowerThrottling = 4; control EXECUTION_SPEED (0x1), state 0 = off.
+        state = _Throttle(1, 0x1, 0x0)
+        k.SetProcessInformation(k.GetCurrentProcess(), 4, ctypes.byref(state),
+                                ctypes.sizeof(state))
+    except Exception:
+        pass                    # older Windows, or not allowed: just run slower
+
+
 def load_local(force_dtype=None):
     """Load the weights once and keep them resident. First call downloads ~3 GB."""
     global _model
+    _full_speed()
     with _model_lock:
         if _model is not None and not force_dtype:
             return _model
@@ -858,12 +889,6 @@ def _calib_add(style_id, px_per_char, rng=CALIB_RANGE):
     return True
 
 
-def _tidy_ratio(style_id):
-    """Tidied width / raw width for this style, or the default before any line."""
-    r = _calib_get(style_id + TIDY_SUFFIX)
-    return r if r is not None and TIDY_RANGE[0] <= r <= TIDY_RANGE[1] else TIDY_DEFAULT_RATIO
-
-
 def style_calibration(style_path):
     """Calibrated px/char for a style image, or None before any good line."""
     return _calib_get(_style_id(Path(style_path).read_bytes()))
@@ -1072,10 +1097,8 @@ def _carrier_line(style_path, gen_text, style_text, job, ppc):
 
 
 # Per-process memory of attempts that already failed, so a re-render does not
-# repeat them: short-line keys whose carrier AND direct results were both bad,
-# and style ids whose calibration probe never produced a good line.
+# repeat them: short-line keys whose carrier AND direct results were both bad.
 _CARRIER_FAILED = set()
-_PROBE_FAILED = set()
 
 
 def generate_line(style_path, gen_text, style_text="", use_cache=True, job=None,
@@ -1130,99 +1153,6 @@ def generate_line(style_path, gen_text, style_text="", use_cache=True, job=None,
     if not rep["ok"] and rep.get("stopped") != "cancelled":
         _CARRIER_FAILED.add(k_fail)
     return img, rep
-
-
-def _rebalance(lines, max_chars, slack=1.25):
-    """Even out the last two lines rather than orphaning a tiny one.
-
-    The model degrades badly on very short input -- a lone five-letter word came
-    back as an unreadable smear -- so "...Studio runs" / "Eruku" gets evened out
-    into two fuller lines before anything is generated.
-    """
-    # Tied to MIN_CHARS, not a fraction of the width: an 11-character orphan
-    # still comes back heavy and smeared even on a wide page.
-    if len(lines) < 2 or len(lines[-1]) >= max(MIN_CHARS, max_chars * 0.35):
-        return lines
-    merged = lines[-2] + " " + lines[-1]
-
-    # Prefer one slightly-too-long line over two short ones. The composer scales
-    # any overflow down to the content width, and a few percent smaller is
-    # invisible -- whereas a short line comes back as an unreadable smear.
-    if len(merged) <= max_chars * slack:
-        lines[-2:] = [merged]
-        return lines
-
-    # Otherwise split so the SHORTER of the two is as long as possible.
-    words = merged.split()
-    best = None
-    for i in range(1, len(words)):
-        a, b = " ".join(words[:i]), " ".join(words[i:])
-        if len(a) > max_chars or len(b) > max_chars:
-            continue
-        score = min(len(a), len(b))
-        if best is None or score > best[0]:
-            best = (score, a, b)
-    if best:
-        lines[-2:] = [best[1], best[2]]
-    return lines
-
-
-def wrap_text(text, max_chars, slack=1.25):
-    """Greedy wrap. Eruku gives no way to measure before generating, so this
-    estimates from px/char (default 15.5, or the style's calibrated value --
-    see _wrap_for) and the page width. `slack` is how far _rebalance may
-    overshoot max_chars to avoid an orphan line."""
-    lines = []
-    for para in (text or "").replace("\t", "    ").split("\n"):
-        if not para.strip():
-            lines.append("")
-            continue
-        para_lines, cur = [], ""
-        for w in para.split(" "):
-            if not w:
-                continue
-            trial = (cur + " " + w).strip()
-            if len(trial) > max_chars and cur:
-                para_lines.append(cur)
-                cur = w
-            else:
-                cur = trial
-        if cur:
-            para_lines.append(cur)
-        lines.extend(_rebalance(para_lines, max_chars, slack))
-    return lines or [""]
-
-
-def _wrap_for(text, content_w, scale, cal, ratio=TIDY_DEFAULT_RATIO):
-    """Wrap to the page using the style's calibrated px/char (default if None).
-
-    `cal` is the width of a raw line; rows are tidied before they are placed
-    (see tidy_line), so they come out `ratio` as wide.
-    """
-    if cal is None:
-        max_chars = max(MIN_CHARS, int(content_w / max(1.0, PX_PER_CHAR * scale)))
-        return wrap_text(text, max_chars)
-    # Floor of MIN_CHARS even if the page is narrow or the letters large: the
-    # model smears anything much shorter.
-    max_chars = max(MIN_CHARS, int(content_w / max(1.0, cal * ratio * WRAP_HEADROOM * scale)))
-    return wrap_text(text, max_chars, slack=CALIB_SLACK)
-
-
-def _probe_text(lines):
-    """The first words of the first line, about MIN_CHARS+3 long, or None.
-
-    Short enough to be cheap, long enough that the width measured from it counts
-    (see MIN_CHARS in _direct_line). None if the line is shorter than MIN_CHARS.
-    """
-    first = next((l for l in lines if l.strip()), "")
-    if len(first) < MIN_CHARS:
-        return None
-    out = ""
-    for w in first.split():
-        out = (out + " " + w).strip()
-        if len(out) >= MIN_CHARS + 3:
-            break
-    return out
 
 
 # --------------------------------------------------------------- mixed maths
@@ -1444,21 +1374,6 @@ def math_size_factor(style_path):
     return max(0.6, min(1.2, xh / XHEIGHT_IN_STRIP))
 
 
-def _strip_alpha(strip, w, h, clean=False):
-    """Resize a dark-on-light strip and turn its luminance into an ink alpha.
-
-    clean=True first stretches the levels so the strip's own paper tone (the
-    model's background is never pure white) drops out. Without that, a strip
-    sliced next to an equation shows as a tinted box on the page.
-    """
-    s = strip.resize((w, h), Image.LANCZOS)
-    lum = np.asarray(s.convert("L")).astype(np.float32) / 255.0
-    if clean:
-        bg, lo = float(np.percentile(lum, 70)), float(np.percentile(lum, 0.5))
-        lum = 1.0 - np.clip((bg - lum - 0.05) / max(bg - lo - 0.05, 0.05), 0, 1)
-    return Image.fromarray((np.clip(1.0 - lum, 0, 1) * 255).astype(np.uint8), "L")
-
-
 def _paste_max(canvas, img, x, y):
     """Add `img` (an ink mask) to `canvas` without one stroke erasing another."""
     box = (x, y, x + img.width, y + img.height)
@@ -1586,196 +1501,458 @@ def _check_placeholders(text, math):
                              "it." % (cp - mathdoc.PUA + 1, count))
 
 
-def _wrap_params(content_w, scale, cal, ratio=TIDY_DEFAULT_RATIO):
-    """(max_chars, slack, output px per character) for wrapping to the page."""
-    if cal is None:
-        return (max(MIN_CHARS, int(content_w / max(1.0, PX_PER_CHAR * scale))),
-                1.25, PX_PER_CHAR * scale)
-    ppc = cal * ratio * WRAP_HEADROOM * scale
-    return max(MIN_CHARS, int(content_w / max(1.0, ppc))), CALIB_SLACK, ppc
 
 
-def _math_rows(text, kit, content_w, scale, cal, ratio=TIDY_DEFAULT_RATIO):
-    """Wrap prose that holds equations into rows.
+# ------------------------------------------------------- units, words and flow
+# A page is laid out by flowing WORD images. The text is cut into generation
+# units from the text alone (never from the page), each unit is generated once
+# and cut into words, and the words are then placed by their real widths. So an
+# edit regenerates only the units it touches, and the page width or text size
+# changes nothing that was generated.
+UNIT_MIN = 30               # a unit may end at a sentence end once it is this long
+UNIT_MAX = 45               # ... and is broken at a word boundary before this
+SPACE_JITTER = 0.10         # +-this share of variation in each word space
+EQUALISE_SCALE = (0.85, 1.18)   # a unit is scaled to the median letter height within this
+EQUALISE_GAIN = (1.0, 1.6)      # faint units are darkened within this; never lightened
+INK_FLOOR = 0.25            # alpha above this is ink
+BLANK_WIDTH_RATIO = 0.83    # tidied width / raw width of a line, for the gap a failed unit leaves
+_CLOSERS = "\"')]}”’"
 
-    A row is "" (blank line), a plain string (prose only, as the old path),
-    ("display", piece), or ("line", items) where items are ("w", word) and
-    ("m", piece, chars). An inline equation counts as its real width in
-    characters and is never broken. A display equation breaks the paragraph.
+
+def _ends_sentence(word):
+    w = word.rstrip(_CLOSERS)
+    return w.endswith((".", "!", "?", "…"))
+
+
+def _chars(words):
+    return len(" ".join(words))
+
+
+def _halve(words):
+    """Two parts of nearly equal length, split at a word boundary."""
+    if len(words) < 2:
+        return [words]
+    i = min(range(1, len(words)),
+            key=lambda k: abs(_chars(words[:k]) - _chars(words[k:])))
+    return [words[:i], words[i:]]
+
+
+def _split_group(words):
+    """Words that must be broken up (longer than UNIT_MAX) into units: filled
+    greedily to UNIT_MAX, the last two units evened out if the last is short."""
+    parts, cur = [], []
+    for w in words:
+        if cur and _chars(cur + [w]) > UNIT_MAX:
+            parts.append(cur)
+            cur = []
+        cur.append(w)
+    parts.append(cur)
+    if len(parts) > 1 and _chars(parts[-1]) < UNIT_MIN:
+        parts[-2:] = _halve(parts[-2] + parts[-1])
+    return parts
+
+
+def split_units(words):
+    """Group a paragraph's prose words into generation units of roughly
+    UNIT_MIN-UNIT_MAX characters, as strings.
+
+    Pure function of the words: the page, the text size and the style play no
+    part, so the line cache keeps hitting when they change. Units end at sentence
+    ends: short sentences are gathered until a unit is UNIT_MIN long, a longer
+    one is cut at word boundaries (_split_group), so an edit is contained up to
+    the next sentence end. A unit shorter than MIN_CHARS is merged into the
+    next one when the result stays within UNIT_MAX + MIN_CHARS, else into the
+    previous one (only the short tail of a paragraph has to); only a paragraph
+    that is itself short stays short.
     """
-    max_chars, slack, ppc = _wrap_params(content_w, scale, cal, ratio)
-    rows = []
-
-    def flush(items):
-        if not items:
-            return
-        if all(it[0] == "w" for it in items):
-            for ln in wrap_text(" ".join(it[1] for it in items), max_chars, slack):
-                rows.append(ln)
-            return
-        cur, n = [], 0
-        for it in items:
-            w = len(it[1]) if it[0] == "w" else it[2]
-            if cur and n + 1 + w > max_chars:
-                rows.append(("line", cur))
-                cur, n = [it], w
+    sentences, cur = [], []
+    for w in words:
+        cur.append(w)
+        if _ends_sentence(w):
+            sentences.append(cur)
+            cur = []
+    if cur:
+        sentences.append(cur)
+    units, pend = [], []
+    for sent in sentences:
+        cand = pend + sent
+        n = _chars(cand)
+        if n <= UNIT_MAX:
+            if n >= UNIT_MIN:
+                units.append(cand)
+                pend = []
             else:
-                cur.append(it)
-                n += w + (1 if n else 0)
-        if cur:
-            rows.append(("line", cur))
+                pend = cand
+        else:
+            units += _split_group(cand)
+            pend = []
+    if pend:
+        units.append(pend)
+    i = 0
+    while len(units) > 1 and i < len(units):
+        if _chars(units[i]) < MIN_CHARS:
+            # Forward when that stays within bounds, so a unit that is already
+            # generated (and cached) before the short one keeps its text.
+            fwd = (i + 1 < len(units)
+                   and _chars(units[i] + units[i + 1]) <= UNIT_MAX + MIN_CHARS)
+            j = i + 1 if fwd or i == 0 else i - 1
+            a, b = min(i, j), max(i, j)
+            units[a:b + 1] = [units[a] + units[b]]
+            i = a
+        else:
+            i += 1
+    return [" ".join(u) for u in units]
 
+
+def _parse_blocks(text, kit):
+    """Text -> ("blank", None) | ("prose", items) | ("display", piece).
+
+    A prose block is one paragraph (broken at a display equation); its items are
+    ("w", word) and ("m", piece) for an inline equation with any text typed
+    against it.
+    """
+    blocks = []
     for para in (text or "").replace("\t", "    ").split("\n"):
         if not para.strip():
-            rows.append("")
+            blocks.append(("blank", None))
             continue
         items = []
-        for tok in para.split(" "):
-            if not tok:
-                continue
-            if not any(mathdoc.PUA <= ord(c) <= mathdoc.PUA_END for c in tok):
-                items.append(("w", tok))
-                continue
-            piece = kit.piece(tok)
-            if piece["display"]:
-                flush(items)
-                items = []
-                rows.append(("display", piece))
+        for tok in para.split():
+            if kit is not None and any(mathdoc.PUA <= ord(c) <= mathdoc.PUA_END for c in tok):
+                piece = kit.piece(tok)
+                if piece["display"]:
+                    if items:
+                        blocks.append(("prose", items))
+                        items = []
+                    blocks.append(("display", piece))
+                else:
+                    items.append(("m", piece))
             else:
-                items.append(("m", piece, max(1, int(np.ceil(piece["mask"].width / ppc)))))
-        flush(items)
-    return rows or [""]
+                items.append(("w", tok))
+        if items:
+            blocks.append(("prose", items))
+    return blocks
 
 
-def _note_tidy(sid, text, tinfo):
-    """Record how much tidying narrowed a good, full-length line (see _tidy_ratio)."""
-    if tinfo.get("tidied") and len(text) >= MIN_CHARS and tinfo["width_before"] > 0:
-        _calib_add(sid + TIDY_SUFFIX, tinfo["width_after"] / tinfo["width_before"],
-                   TIDY_RANGE)
+def _build_stream(blocks):
+    """Blocks -> (stream, units): the items in document order and the units.
 
-
-def _row_text(row):
-    if isinstance(row, str):
-        return row
-    if row[0] == "line":
-        return " ".join(it[1] for it in row[1] if it[0] == "w")
-    return ""
-
-
-def _prose_segments(style_path, style_text, words, ins, job, reps, xh=None):
-    """Generate a row's prose ONCE and cut it where equations belong.
-
-    `ins` maps "number of prose words before the equation" -> equations.
-    Returns (segments, gap_widths, cancelled): segments are (strip slice,
-    baseline row) between the cuts, None where the writing failed;
-    gap_widths are the measured word spaces at the cuts (strip px), [] if
-    unknown. If the gaps cannot be found, each run between equations is
-    generated on its own instead. Every strip is tidied first (see tidy_line), so
-    the cuts are found in evenly spaced, straightened writing.
+    Stream items: word {text, unit, pos, i}, eq {piece}, display {piece},
+    break (a paragraph ends), blankrow. Each unit is {"text", "n", "cuts"}; cuts
+    are the word positions inside it where an inline equation sits.
     """
-    n = len(words)
-    if n == 0:
-        return [], [], False
-    cuts = sorted(k for k in ins if 0 < k < n)
-    prose = " ".join(words)
-    img, rep = generate_line(style_path, prose, style_text, job=job)
-    rep["text"] = prose
-    reps.append(rep)
-    if rep.get("stopped") == "cancelled":
-        return None, [], True
-    if not rep["ok"] and not cuts:
-        return [None], [], False
-    gaps = None
-    if rep["ok"]:
-        img, tinfo = tidy_line(img, prose, xh)
-        rep["tidy"] = tinfo
-        ext = ink_extent(img) or (0, img.width)
-        base = tinfo["baseline"]
-        if base is None:
-            base = BASE_FRAC * img.height
-        start = ext[0] if 0 in ins else 0
-        end = ext[1] if n in ins else img.width
-        if not cuts:
-            return [(img.crop((start, 0, end, img.height)), base)], [], False
-        gaps = find_word_gaps(img, prose)
-    # A failed line, or one whose gaps cannot be found, is redone run by run
-    # below; an equation is never dropped because the writing around it failed.
-    if gaps is not None:
-        bounds = [start]
-        for k in cuts:
-            bounds += [gaps[k - 1][0], gaps[k - 1][1]]
-        bounds.append(end)
-        segs = [(img.crop((bounds[2 * i], 0, bounds[2 * i + 1], img.height)), base)
-                for i in range(len(cuts) + 1)]
-        return segs, [gaps[k - 1][1] - gaps[k - 1][0] for k in cuts], False
-
-    edges = [0] + cuts + [n]
-    segs = []
-    for a, b in zip(edges, edges[1:]):
-        run = " ".join(words[a:b])
-        rimg, rrep = generate_line(style_path, run, style_text, job=job)
-        rrep["text"] = run
-        reps.append(rrep)
-        if rrep.get("stopped") == "cancelled":
-            return None, [], True
-        if not rrep["ok"]:
-            segs.append(None)
-            continue
-        rimg, tinfo = tidy_line(rimg, run, xh)
-        rrep["tidy"] = tinfo
-        x0, x1 = ink_extent(rimg) or (0, rimg.width)
-        rb = tinfo["baseline"]
-        segs.append((rimg.crop((x0, 0, x1, rimg.height)),
-                     BASE_FRAC * rimg.height if rb is None else rb))
-    return segs, [], False
-
-
-def _compose_mixed(chunks, sp, scale, content_w):
-    """Strip slices and equation masks on one baseline -> a row's ink alpha.
-
-    chunks: ("img", strip slice, baseline) or ("eq", piece). Returns
-    {"alpha", "A" (baseline from top), "D" (below baseline), "A0" (strip
-    ascent, None if no strip), "fit", "entries"}; None if nothing to draw.
-    """
-    parts, entries = [], []
-    for c in chunks:
-        if c[0] == "blank":
-            parts.append((Image.new("L", (c[1], 1), 0), 0.0, False))
-        elif c[0] == "img":
-            s = c[1]
-            w, h = max(1, int(s.width * scale)), max(1, int(s.height * scale))
-            parts.append((_strip_alpha(s, w, h, clean=True), c[2] * scale, True))
+    stream, units, index = [], [], 0
+    for kind, val in blocks:
+        if kind == "blank":
+            stream.append({"kind": "blankrow"})
+        elif kind == "display":
+            stream.append({"kind": "display", "piece": val})
         else:
-            parts.append((c[1]["mask"], c[1]["base"], False))
-            entries.extend(c[1]["entries"])
-    if not parts:
+            texts = split_units([v for k, v in val if k == "w"])
+            first = len(units)
+            owner = []
+            for ui, t in enumerate(texts):
+                units.append({"text": t, "n": len(t.split()), "cuts": set()})
+                owner += [(first + ui, p) for p in range(units[-1]["n"])]
+            wi = 0
+            for k, v in val:
+                if k == "m":
+                    if 0 < wi < len(owner) and owner[wi - 1][0] == owner[wi][0]:
+                        # inside a unit: where its words must be split if they cannot be cut
+                        units[owner[wi][0]]["cuts"].add(owner[wi][1])
+                    stream.append({"kind": "eq", "piece": v})
+                else:
+                    stream.append({"kind": "word", "text": v, "unit": owner[wi][0],
+                                   "pos": owner[wi][1], "i": index})
+                    wi += 1
+                    index += 1
+            stream.append({"kind": "break"})
+    return stream, units
+
+
+def _unit_alpha(strip):
+    """Ink coverage 0..1 of a strip on a FIXED scale, so a faint unit stays faint.
+
+    (_ink_weights stretches each strip to its own range, which would hide the
+    differences between units that the one-hand step has to correct.)
+    """
+    lum = np.asarray(strip.convert("L")).astype(np.float32) / 255.0
+    bg = float(np.percentile(lum, 70))
+    return np.clip((bg - lum - 0.05) / 0.70, 0.0, 1.0)
+
+
+def _cut_words(strip, alpha, text, base):
+    """Ink-tight word images of a tidied strip, or None if the gaps cannot be found."""
+    words = text.split()
+    gaps = find_word_gaps(strip, text)
+    w = _ink_weights(strip)
+    if gaps is None or w is None or len(gaps) != len(words) - 1:
         return None
-    A = max(b for _, b, _ in parts)
-    D = max(m.height - b for m, b, _ in parts)
-    strip_asc = [b for _, b, is_strip in parts if is_strip]
-    gap = max(1, int(round(sp)))
-    W = sum(m.width for m, _, _ in parts) + gap * (len(parts) - 1)
+    colink = (w > 0.4).sum(axis=0) >= 2
+    ink = alpha > INK_FLOOR
+    bounds = [0] + [v for g in gaps for v in g] + [strip.width]
+    out = []
+    for i, word in enumerate(words):
+        cols = np.nonzero(colink[bounds[2 * i]:bounds[2 * i + 1]])[0]
+        if cols.size == 0:
+            return None
+        xa = bounds[2 * i] + int(cols[0])
+        xb = bounds[2 * i] + int(cols[-1]) + 1
+        rows = np.nonzero(ink[:, xa:xb].any(axis=1))[0]
+        if rows.size == 0:
+            return None
+        top, bot = int(rows[0]), int(rows[-1]) + 1
+        out.append({"text": word, "alpha": alpha[top:bot, xa:xb], "base": base - top})
+    return out
+
+
+def _whole_unit(strip, alpha, text, base):
+    """The whole unit as one ink-tight image (when its words cannot be cut), or None."""
+    x0, x1 = ink_extent(strip) or (0, strip.width)
+    rows = np.nonzero((alpha[:, x0:x1] > INK_FLOOR).any(axis=1))[0]
+    if rows.size == 0:
+        return None
+    top, bot = int(rows[0]), int(rows[-1]) + 1
+    return {"text": text, "alpha": alpha[top:bot, x0:x1], "base": base - top}
+
+
+WIDE_RETRY = 1.20           # a unit this much wider per character than the style's median is redone
+_RETRIED = set()            # cache keys already retried in this process (one retry only)
+
+
+def _width_per_char(img, text):
+    return img.width / float(max(1, len(text)))
+
+
+def _generate_unit(text, style_path, style_text, job, cal):
+    """generate_line for one unit, with one retry if it came out letter-spaced.
+
+    The model is not deterministic: a unit sometimes comes out far wider per
+    character than the style's usual (`cal`, the calibrated median). Then it is
+    generated once more, and whichever of the two is closer to the median is kept
+    and left in the line cache (the retry itself overwrites the cache, so the
+    first strip is put back if it wins). Carrier-path units are exempt.
+    """
+    img, rep = generate_line(style_path, text, style_text, job=job)
+    rep["text"] = text
+    if not (cal and rep["ok"] and not rep.get("carrier")):
+        return img, rep
+    first = _width_per_char(img, text)
+    if first <= WIDE_RETRY * cal:
+        return img, rep
+    key = _cache_key(style_path.read_bytes(), text, style_text)
+    if key in _RETRIED:
+        return img, rep
+    _RETRIED.add(key)
+    img2, rep2 = generate_line(style_path, text, style_text, use_cache=False, job=job)
+    rep2["text"] = text
+    if rep2.get("stopped") == "cancelled":
+        return img2, rep2
+    second = _width_per_char(img2, text) if rep2["ok"] else None
+    keep2 = second is not None and abs(second - cal) < abs(first - cal)
+    if not keep2 and rep2["ok"]:
+        _cache_put(CACHE_DIR / (key + ".png"), img)
+    kept, krep = (img2, rep2) if keep2 else (img, rep)
+    krep["retry"] = {"first_px_per_char": round(first, 1),
+                     "second_px_per_char": None if second is None else round(second, 1),
+                     "median_px_per_char": cal, "kept": "second" if keep2 else "first"}
+    krep["seconds"] = round(rep.get("seconds", 0) + rep2.get("seconds", 0), 1)
+    return kept, krep
+
+
+def _make_unit(u, style_path, style_text, job, style_xh, cal=None):
+    """Generate one unit (cache and carrier as for any line), tidy it, cut it into
+    words. Fills u: rep, ok, cancelled, and for a good unit xh, dark, base and
+    either words or whole. A unit written fine but with no ink to cut is not ok
+    and its report says reason "uncut" (the style image is not the problem)."""
+    img, rep = _generate_unit(u["text"], style_path, style_text, job, cal)
+    u.update({"rep": rep, "ok": False, "words": None, "whole": None, "s": 1.0,
+              "gain": 1.0, "cancelled": rep.get("stopped") == "cancelled",
+              "runs": None, "displaced": False, "run_reps": None})
+    if u["cancelled"] or not rep["ok"]:
+        return
+    strip, tinfo = tidy_line(img, u["text"], style_xh)
+    rep["tidy"] = tinfo
+    base = tinfo["baseline"]
+    if base is None:
+        base = BASE_FRAC * strip.height
+    alpha = _unit_alpha(strip)
+    ink = alpha[alpha > INK_FLOOR]
+    if ink.size == 0:
+        rep.update({"ok": False, "reason": "uncut"})
+        return
+    u["words"] = _cut_words(strip, alpha, u["text"], base)
+    if u["words"] is None:
+        u["whole"] = _whole_unit(strip, alpha, u["text"], base)
+        if u["whole"] is None:
+            rep.update({"ok": False, "reason": "uncut"})
+            return
+    u.update({"ok": True, "base": float(base), "dark": float(np.median(ink)),
+              "xh": float(strip_xheight(strip) or TIDY_FALLBACK_XH)})
+
+
+def _make_runs(u, style_path, style_text, job, style_xh, cal):
+    """A unit that could not be cut but has an inline equation inside: write the
+    runs of words before, between and after the equations as units of their own,
+    so the equation can sit between them. u["runs"] = [(first word position,
+    unit)] if every run was written; otherwise the unit stays whole and
+    u["displaced"] says its equations land after it. u["run_reps"] holds the
+    reports (flagged "run")."""
+    words = u["text"].split()
+    edges = [0] + sorted(u["cuts"]) + [len(words)]
+    runs = []
+    for a, b in zip(edges, edges[1:]):
+        sub = {"text": " ".join(words[a:b]), "n": b - a, "cuts": set()}
+        _make_unit(sub, style_path, style_text, job, style_xh, cal)
+        sub["rep"]["run"] = True
+        runs.append((a, sub))
+        if sub["cancelled"]:
+            u["cancelled"] = True
+            break
+        if not sub["ok"]:
+            break
+    u["run_reps"] = [sub["rep"] for _, sub in runs]
+    if len(runs) == len(edges) - 1 and all(sub["ok"] for _, sub in runs):
+        u["runs"] = runs
+    elif not u["cancelled"]:
+        u["displaced"] = True
+        u["rep"]["displaced"] = True
+
+
+def _equalise(units):
+    """One hand: scale each good unit to the median letter height and darken the
+    units fainter than the median. Measured on the unit, not per word."""
+    good = [u for u in units if u["ok"]]
+    if not good:
+        return
+    mxh = float(np.median([u["xh"] for u in good]))
+    mdk = float(np.median([u["dark"] for u in good]))
+    for u in good:
+        u["s"] = min(EQUALISE_SCALE[1], max(EQUALISE_SCALE[0], mxh / u["xh"]))
+        u["gain"] = min(EQUALISE_GAIN[1], max(EQUALISE_GAIN[0], mdk / u["dark"]))
+        u["rep"]["scale"] = round(u["s"], 3)
+        u["rep"]["gain"] = round(u["gain"], 3)
+
+
+def _word_image(wd, s, gain, max_w):
+    """(ink mask, baseline row) of a word at scale s, no wider than max_w."""
+    a = wd["alpha"]
+    if a.shape[1] * s > max_w:
+        s = max_w / float(a.shape[1])
+    tw = max(1, min(int(max_w), int(round(a.shape[1] * s))))
+    th = max(1, int(round(a.shape[0] * s)))
+    m = Image.fromarray((np.clip(a * gain, 0, 1) * 255).astype(np.uint8), "L")
+    return m.resize((tw, th), Image.LANCZOS), wd["base"] * s
+
+
+def _piece_image(piece, max_w):
+    m, base = piece["mask"], piece["base"]
+    if m.width > max_w:                         # shrink to fit the row
+        k = max_w / float(m.width)
+        m = m.resize((max(1, int(max_w)), max(1, int(m.height * k))), Image.LANCZOS)
+        base *= k
+    return m, base
+
+
+def _flow(atoms, content_w, space):
+    """Place atoms greedily, by real width, into rows no wider than content_w.
+
+    atoms: ink / blank ({"kind", "w", "key"}), "display" (its own centred row),
+    "break" (end the row), "blankrow" (an empty row). The space before an atom is
+    `space` +-SPACE_JITTER, seeded from the previous atom's key, so the same text
+    always gets the same spacing. Returns rows {"atoms": [(atom, x)], "centre"}.
+    """
+    rows, cur, x, prev = [], [], 0, None
+
+    def close():
+        nonlocal cur, x, prev
+        if cur:
+            rows.append({"atoms": cur, "centre": False})
+        cur, x, prev = [], 0, None
+
+    for a in atoms:
+        k = a["kind"]
+        if k == "break":
+            close()
+        elif k == "blankrow":
+            close()
+            rows.append({"atoms": [], "centre": False})
+        elif k == "display":
+            close()
+            rows.append({"atoms": [(a, 0)], "centre": True})
+        else:
+            gap = 0.0
+            if cur:
+                r = random.Random(zlib.crc32(prev.encode("utf-8")))
+                gap = space * (1.0 + r.uniform(-SPACE_JITTER, SPACE_JITTER))
+                if x + gap + a["w"] > content_w:
+                    close()
+                    gap = 0.0
+            px = int(x + gap)
+            cur.append((a, px))
+            x = px + a["w"]
+            prev = a["key"]
+    close()
+    return rows
+
+
+def _compose_row(row):
+    """A flowed row -> its ink canvas on one baseline, or None if nothing to draw.
+
+    {"alpha", "A" (baseline from top), "D" (below it), "Aq" and "Dq" (the same for
+    the equations alone: only they can make a row need more than one line slot),
+    "boxes": [(map entry, box)]} with boxes in canvas pixels.
+    """
+    inks = [(a, x) for a, x in row["atoms"] if a["kind"] != "blank"]
+    if not inks:
+        return None
+    A = max(0.0, max(a["base"] for a, _ in inks))
+    D = max(0.0, max(a["img"].height - a["base"] for a, _ in inks))
+    eqs = [a for a, _ in inks if a["map"] is None]
+    Aq = max([0.0] + [a["base"] for a in eqs])
+    Dq = max([0.0] + [a["img"].height - a["base"] for a in eqs])
+    W = max(x + a["w"] for a, x in row["atoms"])
     canvas = Image.new("L", (max(1, W), max(1, int(np.ceil(A + D)) + 1)), 0)
-    x = 0
-    for m, b, _ in parts:
-        _paste_max(canvas, m, x, int(round(A - b)))
-        x += m.width + gap
-    fit = 1.0
-    if canvas.width > content_w:                  # never overflow the margin
-        fit = content_w / float(canvas.width)
-        canvas = canvas.resize((content_w, max(1, int(canvas.height * fit))),
-                               Image.LANCZOS)
-    return {"alpha": canvas, "A": A * fit, "D": D * fit, "fit": fit,
-            "A0": max(strip_asc) * fit if strip_asc else None, "entries": entries}
+    boxes = []
+    for a, x in inks:
+        y = int(round(A - a["base"]))
+        _paste_max(canvas, a["img"], x, y)
+        if a["map"] is not None:
+            boxes.append((a["map"], (x, y, x + a["img"].width, y + a["img"].height)))
+    return {"alpha": canvas, "A": A, "D": D, "Aq": Aq, "Dq": Dq, "boxes": boxes,
+            "centre": row["centre"]}
+
+
+def _shrink_row(c, f):
+    """Scale a composed row by f, keeping its boxes on its ink."""
+    al = c["alpha"]
+    nw, nh = max(1, int(al.width * f)), max(1, int(al.height * f))
+    c["boxes"] = [(m, (int(x0 * nw / al.width), int(y0 * nh / al.height),
+                       int(np.ceil(x1 * nw / al.width)), int(np.ceil(y1 * nh / al.height))))
+                  for m, (x0, y0, x1, y1) in c["boxes"]]
+    c["alpha"] = al.resize((nw, nh), Image.LANCZOS)
+    for k in ("A", "D", "Aq", "Dq"):
+        c[k] *= f
 
 
 def render(profile, text, style_path, style_text="", job=None, math=None,
            math_font=None, math_use_profile=False, **overrides):
-    """Render text with Eruku, composed onto pages like the glyph engine.
+    """Render text with Eruku, laid out like the glyph engine by flowing words.
 
-    With `math` (a list of {"display", "latex", "layout"}) the text holds one
-    private-use character per equation; they are drawn from the KaTeX layouts
-    and spliced into the handwriting (see _prose_segments).
+    The text is cut into generation units (see split_units), each unit is
+    generated once, tidied and cut into word images, the units are matched to one
+    hand (_equalise), and the words are flowed into rows by their real widths
+    (_flow). With `math` (a list of {"display", "latex", "layout"}) the text holds
+    one private-use character per equation; they are drawn from the KaTeX layouts
+    and flow as items among the words, display equations on a row of their own.
+
+    The result has `lines` (rows on the pages) and `words`: for each word drawn,
+    {"index", "text", "unit", "page", "row", "box": [x0, y0, x1, y1]} in page
+    pixels. A unit whose words could not be cut is one entry with "whole": True.
+    `words_placed` counts the words drawn; `words_dropped` and
+    `equations_dropped` count what a limit or Stop left out; `whole_units`
+    counts uncut units that had an equation inside whose runs could not be
+    written either, so the equation sits after the unit instead of inside it.
     """
     opts = dict(glyph_render.DEFAULTS)
     opts.update({k: v for k, v in (profile.get("settings") or {}).items()
@@ -1803,176 +1980,110 @@ def render(profile, text, style_path, style_text="", job=None, math=None,
                        size_k=math_size_factor(style_path))
 
     sid = _style_id(style_path.read_bytes())
-
-    def make_rows(cal):
-        ratio = _tidy_ratio(sid)
-        if kit is None:
-            return _wrap_for(text, content_w, scale, cal, ratio)
-        return _math_rows(text, kit, content_w, scale, cal, ratio)
-
     cal = _calib_get(sid)
+    ppc = cal or PX_PER_CHAR
     style_xh = _calib_get(sid + XH_SUFFIX)
-    lines = make_rows(cal)
 
-    # First render with this style: nothing says how wide it writes (15.5 px/char
-    # is one hand; 27 is another), and a mis-sized wrap is scaled down to fit --
-    # tiny handwriting. So generate a short probe from the first words, which
-    # records the style's width, and wrap the whole text again with it. The probe
-    # is cached and is reused when it happens to be a line; otherwise it costs
-    # one short generation, once per style.
-    if cal is None and sid not in _PROBE_FAILED and not is_cancelled(job):
-        probe = _probe_text([_row_text(r) for r in lines])
-        if probe:
-            set_progress(job, stage="calibrate", total=1, done=0,
-                         backend=active_backend(), model_ready=_model is not None,
-                         line=probe)
-            generate_line(style_path, probe, style_text, job=job)
-            cal = _calib_get(sid)
-            if cal is not None:
-                lines = make_rows(cal)
-            elif not is_cancelled(job):
-                _PROBE_FAILED.add(sid)      # do not pay for this failure again
-    truncated = len(lines) > MAX_LINES
-    lines = lines[:MAX_LINES]
-
-    to_draw = sum(1 for l in lines
-                  if (l.strip() if isinstance(l, str) else l[0] == "line"))
-    set_progress(job, stage="load", total=to_draw, done=0,
+    stream, units = _build_stream(_parse_blocks(text, kit))
+    truncated = len(units) > MAX_LINES
+    todo = units[:MAX_LINES]
+    set_progress(job, stage="load", total=len(todo), done=0,
                  backend=active_backend(), model_ready=_model is not None)
 
-    gen, reports = [], []
+    reports = []
     done = 0
     cancelled = False
-    for ln in lines:
+    for u in todo:
         if is_cancelled(job):
             cancelled = True
-            set_progress(job, stage="cancelled", done=done, total=to_draw)
+            set_progress(job, stage="cancelled", done=done, total=len(todo))
             break
-        if isinstance(ln, str) and not ln.strip():
-            gen.append({"kind": "blank"})
-            continue
-        if not isinstance(ln, str) and ln[0] == "display":
-            gen.append({"kind": "mixed", "chunks": [("eq", ln[1])], "sp": 0.0,
-                        "centre": True, "reps": []})
-            continue
-
-        label = _row_text(ln)
-        set_progress(job, stage="generate", done=done, total=to_draw, line=label)
-        if isinstance(ln, str):
-            img, rep = generate_line(style_path, ln, style_text, job=job)
-            if rep.get("stopped") == "cancelled":       # Stop pressed mid-line
-                cancelled = True
-                set_progress(job, stage="cancelled", done=done, total=to_draw)
-                break
-            rep["text"] = ln
-            reports.append(rep)
-            base = None
-            if rep["ok"]:       # the cache keeps the raw strip; tidy at composition
-                img, tinfo = tidy_line(img, ln, style_xh)
-                rep["tidy"] = tinfo
-                _note_tidy(sid, ln, tinfo)
-                base = tinfo["baseline"]
-                if base is None:
-                    base = BASE_FRAC * img.height
-            gen.append({"kind": "strip", "img": img if rep["ok"] else None, "rep": rep,
-                        "base": base})
-            last_rep = rep
-        else:
-            words, ins = [], {}
-            for it in ln[1]:
-                if it[0] == "w":
-                    words.append(it[1])
-                else:
-                    ins.setdefault(len(words), []).append(it[1])
-            reps = []
-            segs, gapw, stop = _prose_segments(style_path, style_text, words, ins,
-                                               job, reps, style_xh)
-            reports.extend(reps)
-            for r in reps:
-                if r.get("tidy"):
-                    _note_tidy(sid, r.get("text", ""), r["tidy"])
-            if stop:
-                cancelled = True
-                set_progress(job, stage="cancelled", done=done, total=to_draw)
-                break
-            cuts = sorted(k for k in ins if 0 < k < len(words))
-            chunks = [("eq", p) for p in ins.get(0, [])]
-            edges = [0] + cuts + [len(words)]
-            for i, seg in enumerate(segs):
-                if seg is not None:
-                    chunks.append(("img", seg[0], seg[1]))
-                else:       # failed writing: leave the space it would have taken
-                    n_ch = len(" ".join(words[edges[i]:edges[i + 1]]))
-                    chunks.append(("blank", max(1, int(n_ch * (cal or PX_PER_CHAR) * scale))))
-                if i < len(cuts):
-                    chunks += [("eq", p) for p in ins[cuts[i]]]
-            if words:
-                chunks += [("eq", p) for p in ins.get(len(words), [])]
-            if gapw:
-                sp = min(max(float(np.median(gapw)) * scale, 0.4 * x_height),
-                         0.9 * x_height)
-            else:
-                sp = max(0.3 * x_height, opts["word_space"] * x_height)
-            gen.append({"kind": "mixed", "chunks": chunks, "sp": sp,
-                        "centre": False, "reps": reps})
-            last_rep = reps[-1] if reps else {"ok": True}
+        set_progress(job, stage="generate", done=done, total=len(todo), line=u["text"])
+        _make_unit(u, style_path, style_text, job, style_xh, cal)
+        if u["ok"] and u["words"] is None and u["cuts"]:
+            _make_runs(u, style_path, style_text, job, style_xh, cal)
+        if u["cancelled"]:                          # Stop pressed mid-unit
+            cancelled = True
+            set_progress(job, stage="cancelled", done=done, total=len(todo))
+            break
+        reports.append(u["rep"])
+        reports.extend(u["run_reps"] or [])
         done += 1
-        set_progress(job, stage="generate", done=done, total=to_draw,
-                     line=label, last_ok=last_rep["ok"],
-                     cached=last_rep.get("cached", False))
+        set_progress(job, stage="generate", done=done, total=len(todo),
+                     line=u["text"], last_ok=u["rep"]["ok"],
+                     cached=u["rep"].get("cached", False))
+    made = units[:done]
+    # The units that are drawn: a unit written as runs is drawn by its runs.
+    drawn = [x for u in made for x in ([sub for _, sub in u["runs"]] if u["runs"] else [u])]
+    _equalise(drawn)
+    good = [u for u in drawn if u["ok"]]
 
-    # Compose each row into an ink alpha. Rows are not all one strip tall: a
-    # fraction makes a row taller, and then it takes extra line slots so the
-    # lines after it stay on the paper's rules.
-    strip_h = max(1, int(STRIP_H * scale))
-    rows, bases, math_out = [], [], []
-    for g in gen:
-        if g["kind"] == "blank":
-            rows.append({"alpha": None, "slots": 1, "dy": 0, "x": 0})
-        elif g["kind"] == "strip":
-            if g["img"] is None:
-                rows.append({"alpha": None, "slots": 1, "dy": 0, "x": 0})
+    # Items in document order -> atoms to flow. Only what was generated is laid
+    # out: the stream stops at the first word of a unit that never ran.
+    atoms, math_out, placed, cut_at = [], [], 0, None
+    for si, s in enumerate(stream):
+        k = s["kind"]
+        if k == "word":
+            if s["unit"] >= done:
+                cut_at = si
+                break
+            u, pos = units[s["unit"]], s["pos"]
+            if u["runs"]:
+                start, u = [r for r in u["runs"] if r[0] <= pos][-1]
+                pos -= start
+            if not u["ok"]:            # failed writing: leave the space it would have taken
+                w = min(content_w, max(1, int(len(s["text"]) * ppc * BLANK_WIDTH_RATIO * scale)))
+                atoms.append({"kind": "blank", "w": w, "key": s["text"]})
                 continue
-            h = strip_h
-            w = max(1, int(g["img"].width * scale))
-            fit = 1.0
-            if w > content_w:                     # never overflow the margin
-                fit = content_w / w
-                h = max(1, int(h * fit))
-                w = content_w
-            g["rep"]["scale"] = round(fit, 3)
-            bases.append(g["base"] * scale * fit)
-            rows.append({"alpha": _strip_alpha(g["img"], w, h, clean=True),
-                         "slots": 1, "dy": 0, "x": 0, "base": g["base"] * scale * fit})
+            placed += 1
+            if u["words"] is not None:
+                wd = u["words"][pos]
+                entry = {"index": s["i"], "text": s["text"], "unit": s["unit"]}
+            elif pos == 0:             # gaps not found: the unit is one unbreakable item
+                wd = u["whole"]
+                entry = {"index": s["i"], "text": u["text"], "unit": s["unit"], "whole": True}
+            else:
+                continue
+            img, base = _word_image(wd, scale * u["s"], u["gain"], content_w)
+            atoms.append({"kind": "ink", "img": img, "base": base, "w": img.width,
+                          "key": entry["text"], "map": entry})
+        elif k in ("eq", "display"):
+            img, base = _piece_image(s["piece"], content_w)
+            math_out.extend(s["piece"]["entries"])
+            atoms.append({"kind": "display" if k == "display" else "ink", "img": img,
+                          "base": base, "w": img.width, "key": "\0eq", "map": None})
         else:
-            c = _compose_mixed(g["chunks"], g["sp"], scale, content_w)
-            if c is None:
-                rows.append({"alpha": None, "slots": 1, "dy": 0, "x": 0})
-                continue
-            for r in g["reps"]:
-                r["scale"] = round(c["fit"], 3)
-            if c["A0"] is not None:
-                bases.append(c["A0"])
-            math_out.extend(c["entries"])
-            x = max(0, (content_w - c["alpha"].width) // 2) if g["centre"] else 0
-            rows.append({"alpha": c["alpha"], "slots": 1, "dy": 0, "x": x,
-                         "mixed": c, "centre": g["centre"]})
-    # Every row sits on the same baseline inside its slot: plain rows are shifted
-    # by the difference to the median, mixed rows (below) by the same amount on
-    # top of whatever room their equations need.
-    default_asc = float(np.median(bases)) if bases else BASE_FRAC * strip_h
+            atoms.append({"kind": k})
+
+    rest = stream[cut_at:] if cut_at is not None else []
+    words_dropped = sum(1 for x in rest if x["kind"] == "word")
+    equations_dropped = sum(1 for x in rest if x["kind"] in ("eq", "display"))
+
+    strip_h = max(1, int(STRIP_H * scale))
+    if good:
+        space = float(np.median([u["xh"] * u["s"] for u in good])) * scale
+        default_asc = float(np.median([u["base"] * u["s"] for u in good])) * scale
+    else:
+        space, default_asc = x_height, BASE_FRAC * strip_h
+
+    # Rows are not all one line tall: an equation makes a row taller, and then it
+    # takes extra line slots so the lines after it stay on the paper's rules.
+    rows = []
+    for fr in _flow(atoms, content_w, space):
+        c = _compose_row(fr)
+        rows.append({"alpha": None if c is None else c["alpha"], "slots": 1, "dy": 0,
+                     "x": 0, "c": c})
     fixed_lpp = (None if page_h is None
                  else max(1, int((page_h - 2 * margin) // line_h)))
     for r in rows:
-        if r.get("base") is not None:
-            r["dy"] = default_asc - r["base"]
-        c = r.get("mixed")
+        c = r["c"]
         if c is None:
             continue
         while True:
-            a0 = c["A0"] if c["A0"] is not None else default_asc
-            up = max(0.0, c["A"] - a0)
-            down = max(0.0, c["D"] - (max(strip_h, line_h) - a0))
+            # Handwriting always fits its slot (loops may touch the next line, as
+            # they do on paper); only an equation can need more room.
+            up = max(0.0, c["Aq"] - default_asc)
+            down = max(0.0, c["Dq"] - (max(strip_h, line_h) - default_asc))
             # An equation that sticks out gets a little air beyond its own
             # extent, so it never touches the neighbouring lines. The baseline
             # itself stays a whole number of slots down, on the paper's rule.
@@ -1982,22 +2093,13 @@ def render(profile, text, style_path, style_text="", job=None, math=None,
             slots = 1 + up_slots + down_slots
             if fixed_lpp is None or slots <= fixed_lpp or c["A"] + c["D"] < 8:
                 break
-            # Taller than a page: scale the whole row down, aspect kept.
-            al = c["alpha"]
-            f = 0.92
-            c["alpha"] = al.resize((max(1, int(al.width * f)), max(1, int(al.height * f))),
-                                   Image.LANCZOS)
-            c["A"] *= f
-            c["D"] *= f
-            if c["A0"] is not None:
-                c["A0"] *= f
+            _shrink_row(c, 0.92)              # taller than a page: scale it, aspect kept
         r["alpha"] = c["alpha"]
-        if r["centre"]:
-            r["x"] = max(0, (content_w - c["alpha"].width) // 2)
+        r["x"] = max(0, (content_w - c["alpha"].width) // 2) if c["centre"] else 0
         r["slots"] = slots
-        r["dy"] = up_slots * line_h - up + default_asc - a0
+        r["dy"] = up_slots * line_h + default_asc - c["A"]
 
-    total_slots = sum(r["slots"] for r in rows) + max(0, len(lines) - len(rows))
+    total_slots = sum(r["slots"] for r in rows)
     if page_h is None:
         page_h = int(margin * 2 + max(1, total_slots) * line_h)
     lines_per_page = max(1, int((page_h - 2 * margin) // line_h))
@@ -2015,42 +2117,51 @@ def render(profile, text, style_path, style_text="", job=None, math=None,
 
     paper_rgb = glyph_render.PAPER_COLORS.get(opts["paper"], (255, 255, 255))
     ink_rgb = glyph_render._hex_to_rgb(glyph_render.resolve_ink(opts))
-    pages = []
-    for chunk in page_rows:
+    pages, word_map = [], []
+    for pi, chunk in enumerate(page_rows):
         page = glyph_render._paper((page_w, page_h), opts["paper"], x_height,
                                    margin, line_h,
                                    sum(r["slots"] for _, r in chunk))
         if opts["paper"] == "transparent":
             page = Image.new("RGBA", (page_w, page_h), (0, 0, 0, 0))
-        for slot, r in chunk:
+        for ri, (slot, r) in enumerate(chunk):
             if r["alpha"] is None:
                 continue
             a = r["alpha"]
             # The model returns dark-on-white; the alpha is its ink, so the ink
             # colour and paper choice still apply.
             layer = Image.new("RGB", a.size, ink_rgb)
-            page.paste(layer, (margin + r["x"], int(margin + slot * line_h + r["dy"])), a)
+            ox, oy = margin + r["x"], int(margin + slot * line_h + r["dy"])
+            page.paste(layer, (ox, oy), a)
+            for m, (x0, y0, x1, y1) in r["c"]["boxes"]:
+                word_map.append(dict(m, page=pi, row=ri, box=[ox + x0, oy + y0, ox + x1, oy + y1]))
         pages.append(page)
+    word_map.sort(key=lambda m: m["index"])
 
     if not cancelled:
-        set_progress(job, stage="compose", done=done, total=to_draw)
-    failed = [r for r in reports if not r["ok"]]
+        set_progress(job, stage="compose", done=done, total=len(todo))
+    unit_reps = [r for r in reports if not r.get("run")]
+    failed = [r for r in unit_reps if not r["ok"]]
     set_progress(job, stage="cancelled" if cancelled else "done",
-                 done=done, total=to_draw)
-    # Only the lines that actually ran should be reported or laid out.
-    lines = lines[:len(gen)]
+                 done=done, total=len(todo))
     return {
         "pages": pages or [Image.new("RGB", (page_w, page_h or 400), paper_rgb)],
-        "lines": len(lines),
+        "lines": len(rows),
         "reports": reports,
         "failed": len(failed),
         "cancelled": cancelled,
         "truncated": truncated,
-        "cached_lines": sum(1 for r in reports if r.get("cached")),
+        "cached_lines": sum(1 for r in unit_reps if r.get("cached")),
+        "units_done": done,
+        "words_placed": placed,
+        "words_dropped": words_dropped,
+        "equations_dropped": equations_dropped,
+        "whole_units": sum(1 for u in made if u["displaced"]),
         "seconds": round(sum(r.get("seconds", 0) for r in reports), 1),
         "missing": [],
         "substituted": [],
         "math": math_out,
+        "words": word_map,
     }
 
 

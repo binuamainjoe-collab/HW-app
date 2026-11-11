@@ -1106,6 +1106,11 @@ def api_render(pid: str, body: RenderBody):
             "truncated": result["truncated"],
             "reports": result["reports"],
             "math": result["math"],
+            "units_done": result["units_done"],
+            "words_placed": result["words_placed"],
+            "words_dropped": result["words_dropped"],
+            "equations_dropped": result["equations_dropped"],
+            "whole_units": result["whole_units"],
         }
     else:
         if not p["chars"]:
