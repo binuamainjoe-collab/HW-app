@@ -56,12 +56,14 @@ def main():
         check("a font renders real ink", ink > 0.005, "ink=%.4f" % ink)
         check("nothing reported missing", not r["missing"], str(r["missing"]))
 
+        # (900 wide: at the 22 px default, 700 sat on a wrap boundary and the two
+        # seeds wrapped differently -- jitter doing its job, not a failure.)
         # The whole point of routing fonts through the glyph renderer: two runs
         # with different seeds must differ, or it is just typed text.
         a1 = np.asarray(render.render(prof, "handwriting varies", font_path=FONT,
-                                      page="auto", width=700, seed=1)["pages"][0].convert("L"))
+                                      page="auto", width=900, seed=1)["pages"][0].convert("L"))
         a2 = np.asarray(render.render(prof, "handwriting varies", font_path=FONT,
-                                      page="auto", width=700, seed=2)["pages"][0].convert("L"))
+                                      page="auto", width=900, seed=2)["pages"][0].convert("L"))
         check("jitter applies to fonts too (not a uniform typeface)",
               a1.shape == a2.shape and not np.array_equal(a1, a2))
 

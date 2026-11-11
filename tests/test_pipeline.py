@@ -131,21 +131,23 @@ def main():
     print("\n5. Import into a profile")
     prof = profiles.create("Synthetic Test")
     pid = prof["id"]
-    added = 0
-    for r in records:
-        if profiles.add_sample(pid, r["char"], r["mask"], r["baseline_y"],
-                               r["unit"], source="sheet"):
-            added += 1
-    prof = profiles.load(pid)
-    check("samples persisted", added == len(records),
-          "%d stored, stats=%s" % (added, prof["stats"]))
-    check("glyph PNGs on disk",
-          all(profiles.glyph_path(pid, c, s["id"]).exists()
-              for c, ss in prof["chars"].items() for s in ss))
+    try:
+        added = 0
+        for r in records:
+            if profiles.add_sample(pid, r["char"], r["mask"], r["baseline_y"],
+                                   r["unit"], source="sheet"):
+                added += 1
+        prof = profiles.load(pid)
+        check("samples persisted", added == len(records),
+              "%d stored, stats=%s" % (added, prof["stats"]))
+        check("glyph PNGs on disk",
+              all(profiles.glyph_path(pid, c, s["id"]).exists()
+                  for c, ss in prof["chars"].items() for s in ss))
+    finally:
+        profiles.delete(pid)        # leave nothing behind between runs
+    check("throwaway profile removed", not profiles.profile_dir(pid).exists())
 
     print("\n   -> artifacts in %s" % out)
-    print("   -> profile kept for render tests: %s" % pid)
-    (config.DATA_DIR / "_test_profile_id").write_text(pid)
 
     print("\n%s  (%d failed)" % ("ALL PASSED" if not FAILS else "FAILURES: " + ", ".join(FAILS), len(FAILS)))
     return 1 if FAILS else 0

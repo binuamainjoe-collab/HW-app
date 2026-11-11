@@ -44,6 +44,18 @@ numbers, which is why one profile can freely mix both capture sources.
 drops below the baseline. That is what makes `p` hang and `b` rise correctly at
 render time, instead of every letter being centred in a box.
 
+## Pages that mix writing and maths
+
+Paste text that contains LaTeX into the Generate tab. The browser finds each equation, checks it with KaTeX and measures it. The handwriting model (Eruku) writes the prose, and each equation is drawn at KaTeX's positions in a handwriting font, on the same page.
+
+Display equations (`$$...$$`, `\[...\]`, or a bare `\begin{...}` environment) get a row of their own, centred. Inline equations (`$...$`, `\(...\)`) stay in the sentence. The line's prose is generated once, then cut at the measured gap between two words, and the equation is set into that gap on the writing's baseline.
+
+An equation that KaTeX rejects is left as typed and flagged before generating, so a wrong formula is never written out silently.
+
+Eruku does not draw the equations itself. It writes whole lines of English prose and needs roughly 18 or more characters to write cleanly. Asked for a single symbol, it does not stop.
+
+The equation font is chosen on the Math tab ("Hand"). Captured glyphs from the profile are used first when that box is ticked.
+
 ## Capturing your handwriting
 
 Three routes, all feeding the same profile:
@@ -402,7 +414,7 @@ and still no coordinates.
 ```
 LaTeX ─► KaTeX renders off-screen ─► measure every glyph
       ─► {char, x, y, baseline, fontSize, italic, font}
-      ─► POST /api/math/composite ─► glyph provider (+ disk cache)
+      ─► POST /api/math/composite ─► glyph provider (memoised for one request)
       ─► paste at KaTeX's coordinates ─► finished equation
 ```
 
@@ -455,15 +467,15 @@ Equations land on the paper's own rules, which means `_rule_ys` has to mirror
 `render._paper`'s geometry exactly or the writing floats a few pixels off every
 line and looks subtly wrong.
 
-Glyph images are cached on disk by (provider, char, size bucket, slant), since
-an equation repeats characters constantly and a miss may be an expensive call.
+Glyph images are memoised in memory for one request only, since
+an equation repeats characters constantly and a miss may be an expensive call. The disk cache was removed because it let one profile's letters appear in another profile's equations.
 
 
 
 Paste LaTeX straight out of a chat window — `$...$`, `$$...$$`, `\[...\]`, or a
 bare `\begin{bmatrix}` — and it is parsed, laid out and drawn into the page.
 
-**Parsing, not pattern-matching.** `app/mathtex.py` tokenises and parses into a
+**Hand-written fallback.** The browser now sends KaTeX layouts and both engines draw from them; the hand-written engine remains only for callers that send no layouts. There, `app/mathtex.py` tokenises and parses into a
 node tree; `app/mathlayout.py` turns that into TeX-style boxes carrying width,
 ascent and descent. That box model is what lets a fraction sit inside a
 superscript inside a matrix cell and still land on the right baseline.
@@ -479,7 +491,7 @@ where the profile has them; only the structural symbols a profile cannot contain
 — radicals, big operators, stretched brackets, Greek — come from a maths font.
 Display equations get a line of their own, inline ones stay in the sentence.
 
-Internally each equation becomes one private-use codepoint that the glyph bank
+On the fallback path, each equation becomes one private-use codepoint that the glyph bank
 knows how to draw, so wrapping, line breaking and pagination needed no changes at
 all — an equation is just an unusually wide letter.
 
@@ -519,17 +531,29 @@ Controls worth knowing:
 - **Shuffle variation** — same text, new random sample choices and jitter.
 - **Paper** — `notebook` and `blackboard` are dark pages; ink flips to white on
   them automatically unless you pick a colour yourself.
-- **Stop** halts a running render. One line is a single uninterruptible call
-  inside the model, so the line in flight finishes (~5s) and nothing further is
-  generated — the lines that completed are still composed and shown, not thrown
-  away. Measured: cancelled 9s into an 8-line render, returned 3.0s later with
-  2 lines kept, 12s total instead of ~48s. `POST /api/eruku/cancel/{job}`.
+- **Stop** halts a running render and interrupts the line in progress. The
+  lines that completed are still composed and shown, not thrown away.
+  Measured when a line could not be interrupted: cancelled 9s into an 8-line
+  render, returned 3.0s later with 2 lines kept, 12s total instead of ~48s.
+  `POST /api/eruku/cancel/{job}`.
 - While Eruku generates, the Generate tab shows what it is doing — style image
   and text feeding the T5 decoder, latent slices emitted one at a time until
   EOG, then the VAE decoding them to an image. It is driven by real progress
   polled from the server, not a decorative loop.
 - Characters missing from the profile fall back to the other case where
   possible, and anything still unavailable is reported under the preview.
+
+## Handwriting size and short lines
+
+Each handwriting style has its own natural width. The app used to assume 15.5 px per character, but one real style measured about 27. Lines were generated too wide and then shrunk to about 60% to fit, so the writing came out much smaller than the size you chose.
+
+The app now learns the width of each style image from lines that finished well: the median of the last 12, stored in `data/eruku_cache/calibration.json`. It wraps with that figure. The first render with a new style writes one short probe line to measure it.
+
+Because sizes are now honest, the default text size went from 34 to 22 (x-height in pixels at 150 dpi). Existing profiles that still had the old default were moved to 22 once.
+
+A line shorter than about 18 characters is written with a few extra words after it, then cropped at the word gap. Short lines on their own often smear or never end.
+
+Every line has a length limit proportional to its text and a time limit. Stop interrupts a line in progress. A line the model could not finish is left blank and reported, and it is never cached.
 
 ## Project layout
 
@@ -547,6 +571,24 @@ app/main.py       FastAPI routes.
 web/              index.html + style.css + app.js. No build step.
 data/profiles/    Your saved handwriting.
 ```
+
+## Limits and safety
+
+The server listens on the local network so a tablet can use it. That means anyone on the same wifi can reach it. Every profile, sample, style and scan id is checked against the exact form the app generates; anything else is "not found".
+
+Limits:
+
+- 25 MB per upload
+- about 60 megapixels per image
+- 20,000 characters per render
+- 400 equations per render
+- 100,000 characters per maths scan
+
+Render options are range-checked before any generation starts. Only one handwriting generation runs at a time; a second request waits.
+
+`debug_save` on the maths routes only works when the server is started with the environment variable `HW_DEBUG=1`.
+
+Tests: `tests/test_safety.py`, `tests/test_mathrender.py` and `tests/test_mixed.py` join the earlier suites. Each is run as a plain script, with `.venv/Scripts/python.exe -u tests/<name>.py`, and ends with `ALL PASSED  (0 failed)`. `tests/test_api.py` needs the server running.
 
 ## Tests
 

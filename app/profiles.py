@@ -146,7 +146,7 @@ def _write_json(pid, data):
 
 
 DEFAULT_SETTINGS = {
-    "x_height": 34,          # render size: x-height in output pixels
+    "x_height": 22,          # render size: x-height in output pixels
     "tracking": 0.10,        # gap between letters, in x-height units
     "word_space": 0.55,      # gap between words
     "line_height": 2.9,      # baseline-to-baseline
@@ -158,6 +158,29 @@ DEFAULT_SETTINGS = {
 }
 
 
+SETTINGS_VERSION = 2
+
+
+def _migrate_settings(data):
+    """One-time: the default letter size dropped from 34 to 22 (version 2).
+
+    34 was only ever comfortable because lines used to be shrunk by accident;
+    with width calibration it is far too big. A profile that has no
+    settings_version and still stores exactly 34 almost certainly never chose
+    it, so it gets the new default. Any other value is the user's choice and is
+    kept. Every profile is then stamped so this never runs again. Returns True
+    if the data changed.
+    """
+    if data.get("settings_version") == SETTINGS_VERSION:
+        return False
+    st = data.get("settings")
+    if (data.get("settings_version") is None and isinstance(st, dict)
+            and st.get("x_height") == 34):
+        st["x_height"] = DEFAULT_SETTINGS["x_height"]
+    data["settings_version"] = SETTINGS_VERSION
+    return True
+
+
 def create(name):
     pid = uuid.uuid4().hex[:12]
     data = {
@@ -166,6 +189,7 @@ def create(name):
         "created": _now(),
         "updated": _now(),
         "settings": dict(DEFAULT_SETTINGS),
+        "settings_version": SETTINGS_VERSION,
         "stats": {},
         "chars": {},
         "style_refs": [],
@@ -182,9 +206,17 @@ def load(pid):
     data = json.loads(p.read_text(encoding="utf-8"))
     data.setdefault("chars", {})
     data.setdefault("style_refs", [])
+    migrated = _migrate_settings(data)
     merged = dict(DEFAULT_SETTINGS)
     merged.update(data.get("settings") or {})
     data["settings"] = merged
+    if migrated:
+        # Re-read under the lock: another writer may have saved since we read,
+        # and writing our copy back would undo its change.
+        with profile_lock(pid):
+            fresh = json.loads(p.read_text(encoding="utf-8"))
+            if _migrate_settings(fresh):
+                _write_json(pid, fresh)
     return data
 
 

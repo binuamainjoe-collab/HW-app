@@ -38,6 +38,7 @@ HAND_FONTS = {
 }
 FONT_DIR = "C:/Windows/Fonts"
 NOTDEF_PROBE = 0xE123           # private use: nothing defines this
+KATEX_XHEIGHT = 0.431           # x-height of KaTeX_Main, as a share of font size
 
 
 def hand_font_paths(key):
@@ -61,12 +62,32 @@ def hand_font_paths(key):
 class FontProvider:
     """Baseline provider: draws from a font file. Fast, always available."""
 
-    def __init__(self, regular, italic=None, name="font"):
+    def __init__(self, regular, italic=None, name="font", match_xheight=False):
         self.regular = str(regular)
         self.italic = str(italic or regular)
         self.name = name
         self._fonts = {}
         self._has = {}
+        self._k = None if match_xheight else 1.0
+
+    def size_factor(self):
+        """How much to shrink this face so its letters match KaTeX's.
+
+        KaTeX lays an equation out for its own fonts, whose x-height is 0.431
+        of the font size. Handwriting faces have much taller lowercase (Segoe
+        Print is about 0.6), so drawn at KaTeX's nominal size every letter is
+        roughly 40% too big: equations tower over the writing around them and
+        glyphs spill out of the boxes KaTeX reserved. Matching x-heights fixes
+        both at once.
+        """
+        if self._k is None:
+            try:
+                probe = ImageFont.truetype(self.regular, 200)
+                top = -probe.getbbox("x", anchor="ls")[1]
+                self._k = max(0.55, min(1.0, KATEX_XHEIGHT / (top / 200.0)))
+            except Exception:
+                self._k = 1.0
+        return self._k
 
     def _font(self, size, italic):
         key = (size, italic)
@@ -88,7 +109,7 @@ class FontProvider:
         return self._has[char]
 
     def glyph(self, char, size, italic=False):
-        f = self._font(size, italic)
+        f = self._font(size * self.size_factor(), italic)
         try:
             x0, y0, x1, y1 = f.getbbox(char, anchor="ls")
         except Exception:
@@ -229,6 +250,13 @@ def _draw_mask(layout, provider, scale=1.0, padding=6):
     H = max(1, int(round(layout["height"] * scale)) + padding * 2)
     if W * H > MAX_CANVAS_PX:
         raise ValueError("That equation would be drawn too large (%d x %d px)." % (W, H))
+    # A handwriting face can be wider than the box KaTeX reserved, and the last
+    # glyph of an equation then hangs past the right edge: "= 0" came out as
+    # "= C". Draw on a canvas with slack on the right and trim it afterwards,
+    # so the mask only grows when ink really went past the edge.
+    slack = int(max([float(g.get("fontSize") or 0) for g in layout.get("glyphs", [])]
+                    + [0.0]) * scale) + padding
+    base_w, W = W, W + slack
     canvas = Image.new("L", (W, H), 0)          # accumulated ink
 
     drawn, missing = 0, []
@@ -254,6 +282,12 @@ def _draw_mask(layout, provider, scale=1.0, padding=6):
             mask = mask.resize((max(1, int(mask.width * min(1.6, k ** 0.3))),
                                 max(1, int(round(box_h)))), Image.LANCZOS)
         x = int(round(g["x"] * scale)) + padding
+        box_w = float(g.get("w") or 0) * scale
+        if not stretchy and box_w > 0:
+            # Centre the glyph in its box. Left-aligning a narrower or wider
+            # face makes every gap in the equation lopsided.
+            x = max(0, int(round(g["x"] * scale + (box_w - mask.width) / 2.0))
+                    + padding)
         if stretchy:
             # A stretched delimiter fills the box KaTeX reserved for it, top to
             # bottom. Sitting it on the baseline instead pushes a tall bracket
@@ -318,6 +352,11 @@ def _draw_mask(layout, provider, scale=1.0, padding=6):
                      x0 + max(1, int(round(b["w"] * scale))),
                      y0 + max(1, int(round(b["h"] * scale)))],
                     outline=255, width=max(1, int(round(b.get("lw", 2) * scale))))
+
+    # Give back the slack that nothing was drawn into.
+    cols = np.nonzero(np.asarray(canvas).max(axis=0))[0]
+    right = int(cols[-1]) + 1 + padding if len(cols) else base_w
+    canvas = canvas.crop((0, 0, max(base_w, min(W, right)), H))
 
     return canvas, {
         "drawn": drawn,

@@ -20,9 +20,9 @@ from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from PIL import Image
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
-from . import (config, docimport, eruku, glyphs, mathcomposite, mathlayout,
+from . import (config, docimport, eruku, glyphs, mathcomposite, mathdoc, mathlayout,
                mathscan, profiles, render, sheet)
 
 SCAN_MAX_AGE_S = 3600          # an unreviewed scan is dropped after an hour
@@ -484,7 +484,8 @@ def _math_provider(source, profile_id, hand_font=None):
             bank = None
     paths = mathcomposite.hand_font_paths(hand_font) if hand_font else None
     if paths:
-        chain.append(mathcomposite.FontProvider(*paths, name="hand:" + hand_font))
+        chain.append(mathcomposite.FontProvider(*paths, name="hand:" + hand_font,
+                                                  match_xheight=True))
     # Last resort, and the only one guaranteed to have every symbol: the maths
     # font. Handwriting faces vary -- Ink Free has no radical or summation.
     chain.append(mathcomposite.FontProvider(MATH_FONT, ITALIC_FONT, name="math"))
@@ -994,6 +995,13 @@ def api_del_style(pid: str, ref_id: str):
 
 
 # --------------------------------------------------------------------- render
+class RenderMath(BaseModel):
+    """One equation the browser already measured with KaTeX."""
+    display: bool = False
+    latex: str = Field("", max_length=5000)
+    layout: KatexLayout
+
+
 class RenderBody(BaseModel):
     text: str = ""
     format: str = "json"          # json | png | pdf
@@ -1015,6 +1023,33 @@ class RenderBody(BaseModel):
     style_ref: str | None = None       # which stored style image Eruku should copy
     use_transcription: bool = False    # see eruku.py: this can cause echo artifacts
     job: str | None = None             # lets the browser poll live progress
+    # Equations: `text` holds chr(0xE000 + i) where math[i] belongs.
+    math: list[RenderMath] | None = None
+    math_font: str | None = None       # handwriting face for equations
+    math_use_profile: bool = False     # try the profile's own glyphs first
+
+
+def _check_render_math(body):
+    """Validate the equations sent with a render; return them as plain dicts.
+
+    Returns None when the request has no `math` field (the old, API-caller
+    path). Every placeholder in the text must have an entry, and every layout
+    passes the same limits as the Math tab.
+    """
+    if body.math is None:
+        return None
+    if len(body.math) > mathdoc.MAX_KATEX_EQUATIONS:
+        raise HTTPException(400, "That text has %d equations; one render takes at most %d. "
+                                 "Please split it into parts."
+                                 % (len(body.math), mathdoc.MAX_KATEX_EQUATIONS))
+    for m in body.math:
+        _check_layout(m.layout)
+    for cp in mathdoc.has_placeholders(body.text):
+        if cp - mathdoc.PUA >= len(body.math):
+            raise HTTPException(400, "The text refers to equation %d but only %d were sent."
+                                % (cp - mathdoc.PUA + 1, len(body.math)))
+    return [{"display": m.display, "latex": m.latex, "layout": m.layout.model_dump()}
+            for m in body.math]
 
 
 @app.post("/api/profiles/{pid}/render")
@@ -1024,8 +1059,10 @@ def api_render(pid: str, body: RenderBody):
         raise HTTPException(400, "That text is %d characters; one render takes at most "
                                  "%d. Please split it into parts and render each."
                                  % (len(body.text), render.MAX_TEXT_CHARS))
+    maths = _check_render_math(body)
     opts = body.model_dump(exclude={"text", "format", "save_settings", "engine",
-                                    "style_ref", "use_transcription", "job"})
+                                    "style_ref", "use_transcription", "job",
+                                    "math", "math_font", "math_use_profile"})
     try:
         opts = render.sanitize_options(opts)
     except ValueError as e:
@@ -1052,7 +1089,9 @@ def api_render(pid: str, body: RenderBody):
         try:
             result = eruku.render(p, body.text, path,
                                   style_text=(ref.get("transcription") if body.use_transcription else ""),
-                                  job=body.job, **opts)
+                                  job=body.job, math=maths,
+                                  math_font=body.math_font or None,
+                                  math_use_profile=body.math_use_profile, **opts)
         except eruku.ErukuError as e:
             # Engine problems are reported as engine problems -- the glyph
             # renderer stays available, so this must never look like an outage.
@@ -1066,12 +1105,15 @@ def api_render(pid: str, body: RenderBody):
             "seconds": result["seconds"],
             "truncated": result["truncated"],
             "reports": result["reports"],
+            "math": result["math"],
         }
     else:
         if not p["chars"]:
             raise HTTPException(400, "This profile has no glyphs yet -- capture some first.")
         try:
-            result = render.render(p, body.text, **opts)
+            result = render.render(p, body.text, math=maths,
+                                   math_font=body.math_font or None,
+                                   math_use_profile=body.math_use_profile, **opts)
         except Exception as e:
             raise HTTPException(500, "Render failed: %s" % e)
         extra = {"engine": "glyph", "math": result.get("math", [])}

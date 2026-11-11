@@ -140,7 +140,7 @@ def scan(text, bank=None, validate=True):
             continue
 
         if not validate:
-            detail.append({"latex": latex, "display": seg["display"],
+            detail.append({"latex": latex, "display": seg["display"], "end": seg["end"],
                            "start": seg["start"]})
             continue
 
@@ -166,7 +166,8 @@ def scan(text, bank=None, validate=True):
                           + ", ".join("\\" + u for u in unknown[:8]),
                 "latex": latex[:90]})
 
-        entry = {"latex": latex, "display": seg["display"], "start": seg["start"]}
+        entry = {"latex": latex, "display": seg["display"], "start": seg["start"],
+                 "end": seg["end"]}
         if bank is not None:
             try:
                 from . import mathlayout

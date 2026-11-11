@@ -23,15 +23,18 @@ Everything learned from probing the live Space is encoded below:
 """
 import hashlib
 import io
+import json
 import os
+import statistics
 import threading
 import time
+import uuid
 
 import numpy as np
 from pathlib import Path
-from PIL import Image, ImageFilter, ImageOps
+from PIL import Image, ImageChops, ImageFilter, ImageOps
 
-from . import config, render as glyph_render
+from . import config, mathdoc, render as glyph_render
 
 SPACE = os.environ.get("ERUKU_SPACE", "carminezacc/eruku")
 MODEL_ID = os.environ.get("ERUKU_MODEL", "blowing-up-groundhogs/eruku")
@@ -70,6 +73,34 @@ TIME_PER_TOKEN_S = 0.15
 TIME_FIRST_CALL_S = 120.0
 _warmed = False
 
+# Only one generation runs at a time (local or hosted): the GPU is shared, a
+# second concurrent forward pass can run it out of memory, and the OOM fallback
+# below reloads the model in slow fp16 for the whole process. A second request
+# waits here; a cancelled job gives up waiting.
+_gen_lock = threading.Lock()
+
+# Line cache housekeeping. Strips are small PNGs; keep the folder bounded.
+CACHE_MAX_BYTES = 300 * 1024 * 1024
+CACHE_SWEEP_EVERY = 25          # writes between sweeps (plus once per process)
+_sweep_lock = threading.Lock()
+_sweep_state = {"done": False, "writes": 0}
+
+# Per-style width calibration: observed px per character of finished lines.
+CALIB_KEEP = 12                 # observations kept per style (median of these)
+CALIB_STYLES = 200              # styles remembered in the file
+CALIB_RANGE = (8.0, 45.0)       # observations outside this are not trusted
+WRAP_HEADROOM = 1.08            # lines vary +-8%: wrap a little narrower
+CALIB_SLACK = 1.10              # _rebalance may overshoot a calibrated line by this
+CALIB_PATH = CACHE_DIR / "calibration.json"
+_calib_lock = threading.Lock()
+
+# Short lines are generated inside a longer carrier phrase and cropped after
+# the real words (see _generate_carrier). Bumping the tag invalidates old
+# carrier cache entries.
+CARRIER_PHRASE = "and then we went home"
+CARRIER_TAG = "carrier1"
+CARRIER_PAD = 6                 # px of blank kept right of the cropped words
+
 # Live progress for the UI. Generation is a long blocking call, so the render
 # publishes where it is and the browser polls it -- the animation shown while
 # waiting reflects real state instead of a decorative loop.
@@ -79,7 +110,7 @@ _progress_lock = threading.Lock()
 _client = None
 _client_lock = threading.Lock()
 _model = None
-_model_lock = threading.Lock()
+_model_lock = threading.RLock()     # load_local re-enters itself on the OOM path
 
 
 def torch_info():
@@ -304,10 +335,16 @@ def unload_local():
         pass
 
 
-def max_tokens_for(gen_text):
-    """Token cap for a line: expected width x margin, clamped. Pure logic."""
-    expected = len(gen_text or "") * PX_PER_CHAR / PX_PER_TOKEN
-    return int(max(TOKEN_FLOOR, min(TOKEN_CEIL, expected * TOKEN_MARGIN + TOKEN_SLACK)))
+def max_tokens_for(gen_text, px_per_char=None):
+    """Token cap for a line: expected width x margin, clamped. Pure logic.
+
+    `px_per_char` is the calibrated width of the style; the cap is never lower
+    than what that width needs (1.6x of it, since inspect_output rejects lines
+    past 40 px/char anyway) and never lower than the default allowance.
+    """
+    px = max(PX_PER_CHAR * TOKEN_MARGIN, 1.6 * float(px_per_char or 0.0))
+    expected = len(gen_text or "") * px / PX_PER_TOKEN
+    return int(max(TOKEN_FLOOR, min(TOKEN_CEIL, expected + TOKEN_SLACK)))
 
 
 def time_limit_for(max_new_tokens, first_call=False):
@@ -358,8 +395,12 @@ class _StopGuard:
 
 
 def _local_generate(style_path, gen_text, style_text="", job=None, info=None,
-                    max_new_tokens=None):
-    """Generate one strip. `info`, if given, receives stopped/tokens/max_new_tokens."""
+                    max_new_tokens=None, _oom=0):
+    """Generate one strip. `info`, if given, receives stopped/tokens/max_new_tokens.
+
+    Callers hold _gen_lock (see _generate_raw), so the OOM fallback below can
+    never race another generation.
+    """
     global _warmed
     import torch
     state = load_local()
@@ -380,10 +421,13 @@ def _local_generate(style_path, gen_text, style_text="", job=None, info=None,
     except Exception as e:
         if "out of memory" in str(e).lower():
             torch.cuda.empty_cache()
-            if state["dtype"] == "float32":
+            if _oom == 0:                             # fragmentation: retry as is
+                return _local_generate(style_path, gen_text, style_text, job, info,
+                                       max_new_tokens, _oom=1)
+            if _oom == 1 and state["dtype"] == "float32":
                 load_local(force_dtype="float16")     # retry smaller, once
                 return _local_generate(style_path, gen_text, style_text, job, info,
-                                       max_new_tokens)
+                                       max_new_tokens, _oom=2)
         raise _friendly(e)
     finally:
         handle.remove()
@@ -475,7 +519,11 @@ def _lift_faint(img):
     stay empty so the quality check can still reject it.
     """
     a = np.asarray(img.convert("L")).astype(np.float32)
-    if a.min() <= 140 or (a < 250).mean() < 0.02:
+    # Two kinds of faint: nearly invisible (lightest ink above 140), or strokes
+    # drawn at a light grey that leave under 1.2% of pixels dark enough to count
+    # (a healthy line has 3-4%; measured 0.8% on a line that failed for this alone).
+    thin = a.min() > 85 and (a < 153).mean() < 0.012
+    if (a.min() <= 140 and not thin) or (a < 250).mean() < 0.02:
         return img, False
     lo, hi = float(np.percentile(a, 0.3)), float(np.percentile(a, 99.7))
     if hi - lo < 12:
@@ -623,7 +671,7 @@ def _run_p90(ink):
     return float(np.percentile(runs, 90)) if runs else 0.0
 
 
-def inspect_output(img, gen_text):
+def inspect_output(img, gen_text, max_ppc=40.0):
     """Detect degenerate output before the user ever sees it.
 
     Two distinct failure modes, both observed for real:
@@ -639,7 +687,7 @@ def inspect_output(img, gen_text):
     ends_at = last / max(1, img.width)
     p90 = _run_p90(ink)
     smeared = p90 > 24.0
-    ok = ppc < 40.0 and ink.mean() > 0.01 and ends_at > 0.75 and not smeared
+    ok = ppc < max_ppc and ink.mean() > 0.01 and ends_at > 0.75 and not smeared
     return {
         "ok": bool(ok),
         "px_per_char": round(float(ppc), 1),
@@ -650,66 +698,425 @@ def inspect_output(img, gen_text):
     }
 
 
-def _cache_key(style_bytes, gen_text, style_text):
+def _cache_key(style_bytes, gen_text, style_text, variant=""):
     h = hashlib.sha256()
     h.update(style_bytes)
     h.update(b"\x00" + gen_text.encode("utf-8"))
     h.update(b"\x00" + (style_text or "").encode("utf-8"))
+    if variant:                     # direct results keep their original key
+        h.update(b"\x00" + variant.encode("utf-8"))
     return h.hexdigest()[:24]
 
 
-def generate_line(style_path, gen_text, style_text="", use_cache=True, job=None):
+# ------------------------------------------------------------------ line cache
+_sweep_run_lock = threading.Lock()
+
+
+def _cache_get(path):
+    """The cached strip, or None. A half-written or corrupt file is a miss."""
+    try:
+        with Image.open(path) as im:
+            img = im.convert("RGB")           # convert() forces a full decode
+    except FileNotFoundError:
+        return None
+    except Exception:
+        try:
+            path.unlink()                     # unreadable: drop it and regenerate
+        except OSError:
+            pass
+        return None
+    try:
+        os.utime(path)                        # recently used survives the sweep
+    except OSError:
+        pass
+    return img
+
+
+def _cache_put(path, img):
+    """Write through a temp file so a reader never sees half a PNG."""
+    tmp = path.with_name("%s.%s.tmp" % (path.stem, uuid.uuid4().hex[:8]))
+    try:
+        img.save(tmp, format="PNG")
+        os.replace(tmp, path)
+    except OSError:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        return False
+    _maybe_sweep(wrote=True)
+    return True
+
+
+def sweep_cache(max_bytes=None):
+    """Delete the oldest cached strips until the folder fits. Returns count deleted."""
+    limit = CACHE_MAX_BYTES if max_bytes is None else max_bytes
+    removed = 0
+    with _sweep_run_lock:
+        entries, total, now = [], 0, time.time()
+        try:
+            listing = list(os.scandir(CACHE_DIR))
+        except OSError:
+            return 0
+        for e in listing:
+            try:
+                st = e.stat()
+            except OSError:
+                continue
+            if e.name.endswith(".tmp"):
+                if now - st.st_mtime > 3600:  # abandoned by a crashed writer
+                    try:
+                        os.unlink(e.path)
+                    except OSError:
+                        pass
+            elif e.name.endswith(".png"):
+                entries.append((st.st_mtime, st.st_size, e.path))
+                total += st.st_size
+        entries.sort()
+        for _, size, p in entries:
+            if total <= limit:
+                break
+            try:
+                os.unlink(p)
+                removed += 1
+            except OSError:
+                pass
+            total -= size
+    return removed
+
+
+def _maybe_sweep(wrote=False):
+    """Once per process, then every CACHE_SWEEP_EVERY writes."""
+    with _sweep_lock:
+        if wrote:
+            _sweep_state["writes"] += 1
+        due = (not _sweep_state["done"]
+               or (wrote and _sweep_state["writes"] % CACHE_SWEEP_EVERY == 0))
+        _sweep_state["done"] = True
+    if due:
+        sweep_cache()
+
+
+# ---------------------------------------------------------- width calibration
+XH_SUFFIX = "-xh"       # calibration key for a style's letter height
+
+
+def _style_id(style_bytes):
+    return hashlib.sha256(style_bytes).hexdigest()[:16]
+
+
+def _calib_read():
+    try:
+        data = json.loads(CALIB_PATH.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _calib_get(style_id):
+    """Median of the last CALIB_KEEP observed px/char for this style, or None."""
+    with _calib_lock:
+        obs = _calib_read().get(style_id)
+    obs = [float(v) for v in (obs if isinstance(obs, list) else [])
+           if isinstance(v, (int, float))]
+    return round(statistics.median(obs[-CALIB_KEEP:]), 2) if obs else None
+
+
+def _calib_add(style_id, px_per_char):
+    """Record one observation (atomic file replace). False if not trusted."""
+    if not CALIB_RANGE[0] <= px_per_char <= CALIB_RANGE[1]:
+        return False
+    with _calib_lock:
+        data = _calib_read()
+        prev = data.pop(style_id, [])         # re-insert so recent styles sit last
+        obs = [float(v) for v in (prev if isinstance(prev, list) else [])
+               if isinstance(v, (int, float))]
+        obs.append(round(float(px_per_char), 2))
+        data[style_id] = obs[-CALIB_KEEP:]
+        while len(data) > CALIB_STYLES:
+            data.pop(next(iter(data)))
+        tmp = CALIB_PATH.with_name("calibration.%s.tmp" % uuid.uuid4().hex[:8])
+        try:
+            tmp.write_text(json.dumps(data), encoding="utf-8")
+            os.replace(tmp, CALIB_PATH)
+        except OSError:
+            try:
+                tmp.unlink()
+            except OSError:
+                pass
+            return False
+    return True
+
+
+def style_calibration(style_path):
+    """Calibrated px/char for a style image, or None before any good line."""
+    return _calib_get(_style_id(Path(style_path).read_bytes()))
+
+
+# ------------------------------------------------------------------ word gaps
+MIN_GAP_PX = 3          # a gap narrower than this is never a word space
+
+
+def find_word_gaps(strip, text):
+    """Column ranges (x_start, x_end) -- end exclusive -- of each space in `text`.
+
+    One range per inter-word space, in order; [] for a single word; None when it
+    cannot be done reliably (too few candidate gaps, blank or low-contrast strip,
+    or a pick that lands far from where the word lengths say it should).
+
+    Empty-column runs inside the ink extent are the candidates (a column with
+    fewer than 2 ink pixels counts as empty, so specks do not split a gap). If
+    there are more candidates than spaces -- gaps inside words -- the best
+    increasing assignment wins, where a candidate scores for being wide and is
+    penalised for sitting far from the position implied by character counts.
+    """
+    t = (text or "").strip()
+    words = t.split()
+    if len(words) < 2:
+        return []
+    need = len(words) - 1
+
+    a = np.asarray(strip.convert("L")).astype(np.float32)
+    lo, hi = float(np.percentile(a, 0.5)), float(np.percentile(a, 99.5))
+    if hi - lo < 30:
+        return None
+    cols = (a < lo + 0.6 * (hi - lo)).sum(axis=0) >= 2
+    idx = np.nonzero(cols)[0]
+    if idx.size == 0:
+        return None
+    x0, x1 = int(idx[0]), int(idx[-1])
+    empty = (~cols[x0:x1 + 1]).astype(np.int8)
+    d = np.diff(np.concatenate(([0], empty, [0])))
+    cands = [(x0 + int(s), x0 + int(e))
+             for s, e in zip(np.nonzero(d == 1)[0], np.nonzero(d == -1)[0])
+             if e - s >= MIN_GAP_PX]
+    if len(cands) < need:
+        return None
+
+    extent = x1 - x0 + 1
+    char_w = extent / len(t)
+    exp, pos = [], 0
+    for w in words[:need]:
+        pos = t.index(w, pos) + len(w)
+        exp.append(x0 + extent * (pos + 0.5) / len(t))
+        pos += 1
+    cen = [(s + e) / 2.0 for s, e in cands]
+    wid = [(e - s) / char_w for s, e in cands]
+
+    def cost(i, j):
+        return ((cen[j] - exp[i]) / char_w) ** 2 / 16.0 - min(wid[j], 3.0)
+
+    C = len(cands)
+    INF = float("inf")
+    dp = [[INF] * C for _ in range(need)]
+    back = [[-1] * C for _ in range(need)]
+    for j in range(C):
+        dp[0][j] = cost(0, j)
+    for i in range(1, need):
+        best, arg = INF, -1
+        for j in range(C):
+            if j > 0 and dp[i - 1][j - 1] < best:
+                best, arg = dp[i - 1][j - 1], j - 1
+            if arg >= 0:
+                dp[i][j] = best + cost(i, j)
+                back[i][j] = arg
+    j = min(range(C), key=lambda c: dp[need - 1][c])
+    if dp[need - 1][j] == INF:
+        return None
+    chosen = []
+    for i in range(need - 1, -1, -1):
+        chosen.append(j)
+        j = back[i][j]
+    chosen.reverse()
+    if any(abs(cen[c] - exp[i]) > 8.0 * char_w for i, c in enumerate(chosen)):
+        return None
+    return [cands[c] for c in chosen]
+
+
+# ----------------------------------------------------------------- generation
+def _acquire_slot(job):
+    """Take the single generation slot, or give up if the job is cancelled."""
+    while not _gen_lock.acquire(timeout=0.25):
+        if is_cancelled(job):
+            return False
+    if is_cancelled(job):
+        _gen_lock.release()
+        return False
+    return True
+
+
+def _generate_raw(style_path, gen_text, style_text="", job=None, px_per_char=None):
+    """One generation (local or hosted) under the single-slot lock.
+
+    Returns (strip, info). A job cancelled before its turn never starts: it gets
+    a blank strip and info["stopped"] == "cancelled".
+    """
+    info = {}
+    if not _acquire_slot(job):
+        info.update({"stopped": "cancelled", "tokens": 0, "max_new_tokens": 0})
+        return Image.new("RGB", (STRIP_H, STRIP_H), "white"), info
+    try:
+        if active_backend() == "local":
+            img = _local_generate(style_path, gen_text, style_text, job=job, info=info,
+                                  max_new_tokens=max_tokens_for(gen_text, px_per_char))
+        else:
+            from gradio_client import handle_file
+            client = get_client()
+            try:
+                result = client.predict(style_image=handle_file(str(style_path)),
+                                        style_text=style_text or "",
+                                        gen_text=gen_text,
+                                        api_name=API_NAME)
+            except Exception as e:
+                reset_client()      # a broken client must not be reused
+                raise _friendly(e)
+            if not isinstance(result, (list, tuple)) or not result or not result[0]:
+                raise ErukuError("Eruku returned no image. Space said: %s" % str(result)[:200])
+            img = Image.open(result[0]).convert("RGB")
+    finally:
+        _gen_lock.release()
+    return img, info
+
+
+def _gen_fields(info, seconds, lifted):
+    return {"cached": False, "seconds": round(seconds, 1), "lifted": bool(lifted),
+            "backend": active_backend(), "stopped": info.get("stopped"),
+            "tokens": info.get("tokens"), "max_new_tokens": info.get("max_new_tokens")}
+
+
+def _direct_line(style_path, gen_text, style_text, use_cache, job, ppc, key, sid):
+    cached = CACHE_DIR / (key + ".png")
+    if use_cache:
+        img = _cache_get(cached)
+        if img is not None:
+            rep = inspect_output(img, gen_text)
+            rep.update({"cached": True, "seconds": 0.0, "stopped": None,
+                        "width": img.width})
+            # Lines cached before letter height was tracked can still teach
+            # it, once, so equations are sized right without a new generation.
+            if (rep["ok"] and len(gen_text) >= MIN_CHARS
+                    and _calib_get(sid + XH_SUFFIX) is None):
+                xh = strip_xheight(img)
+                if xh:
+                    _calib_add(sid + XH_SUFFIX, xh)
+            return img, rep
+    t0 = time.time()
+    img, info = _generate_raw(style_path, gen_text, style_text, job, ppc)
+    img, lifted = _lift_faint(img)
+    rep = inspect_output(img, gen_text)
+    rep.update(_gen_fields(info, time.time() - t0, lifted))
+    rep["width"] = img.width
+    if rep["stopped"]:
+        rep["ok"] = False       # truncated or cut short: never show it as good
+    if rep["ok"]:
+        _cache_put(cached, img)  # only cache good output
+        if len(gen_text) >= MIN_CHARS:
+            _calib_add(sid, img.width / len(gen_text))
+            xh = strip_xheight(img)
+            if xh:
+                _calib_add(sid + XH_SUFFIX, xh)   # letter height, for equations
+    return img, rep
+
+
+def _carrier_max_ppc(gen_text):
+    # A lone glyph is legitimately wider than 40 px per character.
+    return 40.0 if len(gen_text.strip()) >= 4 else 90.0
+
+
+def _carrier_line(style_path, gen_text, style_text, job, ppc):
+    """Generate gen_text followed by a carrier phrase, crop after the real words.
+
+    Returns (strip, report, status): status "ok", "cancelled", or "failed" (no
+    reliable gap, generation did not finish, or the crop failed inspection).
+    """
+    real = gen_text.strip()
+    text = real + " " + CARRIER_PHRASE
+    t0 = time.time()
+    img, info = _generate_raw(style_path, text, style_text, job, ppc)
+    img, lifted = _lift_faint(img)
+    fields = _gen_fields(info, time.time() - t0, lifted)
+    if info.get("stopped") == "cancelled":
+        rep = {"ok": False, "carrier": False}
+        rep.update(fields)
+        return img, rep, "cancelled"
+    if info.get("stopped"):
+        return None, None, "failed"
+    gaps = find_word_gaps(img, text)
+    k = len(real.split())
+    if gaps is None or len(gaps) < k:
+        return None, None, "failed"
+    xs, xe = gaps[k - 1]
+    crop = img.crop((0, 0, min(xe, xs + CARRIER_PAD), img.height))
+    rep = inspect_output(crop, gen_text, max_ppc=_carrier_max_ppc(gen_text))
+    rep.update(fields)
+    rep.update({"carrier": True, "carrier_text": text, "width": crop.width})
+    if not rep["ok"]:
+        return None, None, "failed"
+    return crop, rep, "ok"
+
+
+# Per-process memory of attempts that already failed, so a re-render does not
+# repeat them: short-line keys whose carrier AND direct results were both bad,
+# and style ids whose calibration probe never produced a good line.
+_CARRIER_FAILED = set()
+_PROBE_FAILED = set()
+
+
+def generate_line(style_path, gen_text, style_text="", use_cache=True, job=None,
+                  carrier=True):
     """One generation, local or hosted. Returns (PIL strip, report dict).
 
     report["stopped"] is None for a natural finish, else "token_cap",
     "time_limit" or "cancelled" (local backend); such output is never cached.
+    One generation runs at a time process-wide; a second caller waits.
+
+    Text shorter than MIN_CHARS is not sent alone: it is generated inside a
+    longer carrier phrase and cropped after the real words, and the report says
+    "carrier": True. If no gap can be found the text is generated directly and
+    the report says "carrier": "failed". carrier=False skips this.
+    Good natural-length lines also feed the per-style width calibration.
     """
-    if active_backend() != "local":
-        from gradio_client import handle_file
-    else:
-        handle_file = None
-
     style_bytes = style_path.read_bytes()
-    key = _cache_key(style_bytes, gen_text, style_text)
-    cached = CACHE_DIR / (key + ".png")
-    if use_cache and cached.exists():
-        img = Image.open(cached).convert("RGB")
-        rep = inspect_output(img, gen_text)
-        rep.update({"cached": True, "seconds": 0.0})
-        return img, rep
+    sid = _style_id(style_bytes)
+    _maybe_sweep()
+    ppc = _calib_get(sid)
 
-    t0 = time.time()
-    gen_info = {}
-    if active_backend() == "local":
-        img = _local_generate(style_path, gen_text, style_text, job=job, info=gen_info)
-    else:
-        client = get_client()
-        try:
-            result = client.predict(style_image=handle_file(str(style_path)),
-                                    style_text=style_text or "",
-                                    gen_text=gen_text,
-                                    api_name=API_NAME)
-        except Exception as e:
-            reset_client()      # a broken client must not be reused
-            raise _friendly(e)
-        if not isinstance(result, (list, tuple)) or not result or not result[0]:
-            raise ErukuError("Eruku returned no image. Space said: %s" % str(result)[:200])
-        img = Image.open(result[0]).convert("RGB")
-    img, lifted = _lift_faint(img)
-    rep = inspect_output(img, gen_text)
-    rep.update({"cached": False, "seconds": round(time.time() - t0, 1),
-                "lifted": bool(lifted), "backend": active_backend(),
-                "stopped": gen_info.get("stopped"),
-                "tokens": gen_info.get("tokens"),
-                "max_new_tokens": gen_info.get("max_new_tokens")})
-    if rep["stopped"]:
-        rep["ok"] = False       # truncated or cut short: never show it as good
-    if rep["ok"]:
-        img.save(cached)        # only cache good output
+    if not (carrier and 0 < len(gen_text.strip()) < MIN_CHARS):
+        key = _cache_key(style_bytes, gen_text, style_text)
+        return _direct_line(style_path, gen_text, style_text, use_cache, job, ppc,
+                            key, sid)
+
+    k_ok = _cache_key(style_bytes, gen_text, style_text, CARRIER_TAG)
+    k_fail = _cache_key(style_bytes, gen_text, style_text, CARRIER_TAG + "-failed")
+    if use_cache:
+        for key, label in ((k_ok, True), (k_fail, "failed")):
+            img = _cache_get(CACHE_DIR / (key + ".png"))
+            if img is not None:
+                rep = inspect_output(img, gen_text,
+                                     max_ppc=_carrier_max_ppc(gen_text) if label is True else 40.0)
+                rep.update({"cached": True, "seconds": 0.0, "stopped": None,
+                            "width": img.width, "carrier": label})
+                return img, rep
+    if k_fail in _CARRIER_FAILED:       # both attempts were bad before: go direct
+        img, rep = _direct_line(style_path, gen_text, style_text, use_cache, job, ppc,
+                                k_fail, sid)
+        rep["carrier"] = "failed"
+        return img, rep
+    img, rep, status = _carrier_line(style_path, gen_text, style_text, job, ppc)
+    if status == "ok":
+        _cache_put(CACHE_DIR / (k_ok + ".png"), img)
+        return img, rep
+    if status == "cancelled":
+        return img, rep
+    img, rep = _direct_line(style_path, gen_text, style_text, use_cache, job, ppc,
+                            k_fail, sid)
+    rep["carrier"] = "failed"
+    if not rep["ok"] and rep.get("stopped") != "cancelled":
+        _CARRIER_FAILED.add(k_fail)
     return img, rep
 
 
-def _rebalance(lines, max_chars):
+def _rebalance(lines, max_chars, slack=1.25):
     """Even out the last two lines rather than orphaning a tiny one.
 
     The model degrades badly on very short input -- a lone five-letter word came
@@ -725,7 +1132,7 @@ def _rebalance(lines, max_chars):
     # Prefer one slightly-too-long line over two short ones. The composer scales
     # any overflow down to the content width, and a few percent smaller is
     # invisible -- whereas a short line comes back as an unreadable smear.
-    if len(merged) <= max_chars * 1.25:
+    if len(merged) <= max_chars * slack:
         lines[-2:] = [merged]
         return lines
 
@@ -744,9 +1151,11 @@ def _rebalance(lines, max_chars):
     return lines
 
 
-def wrap_text(text, max_chars):
+def wrap_text(text, max_chars, slack=1.25):
     """Greedy wrap. Eruku gives no way to measure before generating, so this
-    estimates from the measured ~15.5 px/char and the page width."""
+    estimates from px/char (default 15.5, or the style's calibrated value --
+    see _wrap_for) and the page width. `slack` is how far _rebalance may
+    overshoot max_chars to avoid an orphan line."""
     lines = []
     for para in (text or "").replace("\t", "    ").split("\n"):
         if not para.strip():
@@ -764,12 +1173,456 @@ def wrap_text(text, max_chars):
                 cur = trial
         if cur:
             para_lines.append(cur)
-        lines.extend(_rebalance(para_lines, max_chars))
+        lines.extend(_rebalance(para_lines, max_chars, slack))
     return lines or [""]
 
 
-def render(profile, text, style_path, style_text="", job=None, **overrides):
-    """Render text with Eruku, composed onto pages like the glyph engine."""
+def _wrap_for(text, content_w, scale, cal):
+    """Wrap to the page using the style's calibrated px/char (default if None)."""
+    if cal is None:
+        max_chars = max(MIN_CHARS, int(content_w / max(1.0, PX_PER_CHAR * scale)))
+        return wrap_text(text, max_chars)
+    # Floor of MIN_CHARS even if the page is narrow or the letters large: the
+    # model smears anything much shorter.
+    max_chars = max(MIN_CHARS, int(content_w / max(1.0, cal * WRAP_HEADROOM * scale)))
+    return wrap_text(text, max_chars, slack=CALIB_SLACK)
+
+
+def _probe_text(lines):
+    """The first words of the first line, about MIN_CHARS+3 long, or None.
+
+    Short enough to be cheap, long enough that the width measured from it counts
+    (see MIN_CHARS in _direct_line). None if the line is shorter than MIN_CHARS.
+    """
+    first = next((l for l in lines if l.strip()), "")
+    if len(first) < MIN_CHARS:
+        return None
+    out = ""
+    for w in first.split():
+        out = (out + " " + w).strip()
+        if len(out) >= MIN_CHARS + 3:
+            break
+    return out
+
+
+# --------------------------------------------------------------- mixed maths
+# Equations arrive as one private-use character each inside the prose. They are
+# drawn from KaTeX layouts (mathdoc) and spliced into rows of Eruku handwriting.
+MATH_SIZE_RATIO = 2.15      # display equation font size, in x-heights (glyph engine's)
+MATH_INLINE_SCALE = 0.82    # inline equations are this much smaller
+MATH_PAD = 3                # px of padding round an equation mask
+MATH_LITERAL_EM = 1.21      # KaTeX text font size / em, for punctuation beside an equation
+BASE_FRAC = 0.66            # fallback baseline row as a fraction of strip height
+
+
+def _ink_weights(strip):
+    """Ink coverage 0..1 of a dark-on-light strip, or None if it is blank."""
+    a = np.asarray(strip.convert("L")).astype(np.float32)
+    lo, hi = float(np.percentile(a, 0.5)), float(np.percentile(a, 99.5))
+    if hi - lo < 30:
+        return None
+    return np.clip((hi - a) / (hi - lo), 0.0, 1.0)
+
+
+def ink_extent(strip):
+    """(x_first, x_end_exclusive) of the ink columns, or None."""
+    w = _ink_weights(strip)
+    if w is None:
+        return None
+    idx = np.nonzero((w > 0.4).sum(axis=0) >= 2)[0]
+    if idx.size == 0:
+        return None
+    return int(idx[0]), int(idx[-1]) + 1
+
+
+def strip_baseline(strip):
+    """Row (in strip pixels) the handwriting sits on, estimated from its ink.
+
+    The x-height band is the densest part of a line of writing; ascenders and
+    descenders are thin. So: find the densest row, grow downwards while the
+    density stays above 40% of it, and the first row below that band is the
+    baseline. Returns None for a blank strip.
+    """
+    w = _ink_weights(strip)
+    if w is None:
+        return None
+    prof = w.sum(axis=1)
+    prof = np.convolve(prof, np.ones(3) / 3.0, mode="same")
+    peak = float(prof.max())
+    if peak <= 0:
+        return None
+    y = int(np.argmax(prof))
+    thr = 0.4 * peak
+    while y + 1 < len(prof) and prof[y + 1] >= thr:
+        y += 1
+    return float(y + 1)
+
+
+def strip_xheight(strip):
+    """Height (in strip pixels) of the body of the letters, or None.
+
+    Same reading of the ink as `strip_baseline`: the dense band is the x-height,
+    so its top and bottom are found by growing out from the densest row.
+    """
+    w = _ink_weights(strip)
+    if w is None:
+        return None
+    prof = np.convolve(w.sum(axis=1), np.ones(3) / 3.0, mode="same")
+    peak = float(prof.max())
+    if peak <= 0:
+        return None
+    top = bot = int(np.argmax(prof))
+    thr = 0.4 * peak
+    while bot + 1 < len(prof) and prof[bot + 1] >= thr:
+        bot += 1
+    while top - 1 >= 0 and prof[top - 1] >= thr:
+        top -= 1
+    return float(bot - top + 1)
+
+
+def math_size_factor(style_path):
+    """How much to scale equations so they match THIS hand's letter size.
+
+    Equation size is derived from the nominal x-height, which assumes every
+    style writes letters XHEIGHT_IN_STRIP pixels tall in the model's strip.
+    Measured on real output, one hand wrote 11-18px (median 17), so equations
+    sized by the nominal value stood taller than the words beside them. The
+    letter height of each good line is recorded next to the width calibration
+    and the median is used here. The style IMAGE is no use for this: it is
+    cropped tight to the writing, so its letters fill the strip.
+
+    Returns 1.0 until a line has been generated with this style.
+    """
+    try:
+        xh = _calib_get(_style_id(Path(style_path).read_bytes()) + XH_SUFFIX)
+    except Exception:
+        xh = None
+    if not xh:
+        return 1.0
+    return max(0.6, min(1.2, xh / XHEIGHT_IN_STRIP))
+
+
+def _strip_alpha(strip, w, h, clean=False):
+    """Resize a dark-on-light strip and turn its luminance into an ink alpha.
+
+    clean=True first stretches the levels so the strip's own paper tone (the
+    model's background is never pure white) drops out. Without that, a strip
+    sliced next to an equation shows as a tinted box on the page.
+    """
+    s = strip.resize((w, h), Image.LANCZOS)
+    lum = np.asarray(s.convert("L")).astype(np.float32) / 255.0
+    if clean:
+        bg, lo = float(np.percentile(lum, 70)), float(np.percentile(lum, 0.5))
+        lum = 1.0 - np.clip((bg - lum - 0.05) / max(bg - lo - 0.05, 0.05), 0, 1)
+    return Image.fromarray((np.clip(1.0 - lum, 0, 1) * 255).astype(np.uint8), "L")
+
+
+def _paste_max(canvas, img, x, y):
+    """Add `img` (an ink mask) to `canvas` without one stroke erasing another."""
+    box = (x, y, x + img.width, y + img.height)
+    canvas.paste(ImageChops.lighter(canvas.crop(box), img), box)
+
+
+def _hcat(parts, gap):
+    """Join (mask, baseline) pieces left to right on a shared baseline."""
+    if len(parts) == 1:
+        return parts[0]
+    asc = max(b for _, b in parts)
+    desc = max(m.height - b for m, b in parts)
+    w = sum(m.width for m, _ in parts) + gap * (len(parts) - 1)
+    canvas = Image.new("L", (max(1, w), max(1, int(np.ceil(asc + desc)) + 1)), 0)
+    x = 0
+    for m, b in parts:
+        _paste_max(canvas, m, x, int(round(asc - b)))
+        x += m.width + gap
+    return canvas, asc
+
+
+class _MathKit:
+    """Equations of one request, drawn lazily and cached, plus their pieces."""
+
+    def __init__(self, profile, math, math_font, use_profile, x_height, content_w,
+                 max_h=None, size_k=1.0):
+        self.max_h = max_h
+        self.size_k = float(size_k)
+        self.items = math
+        self.provider = mathdoc.make_provider(profile, math_font, bool(use_profile))
+        self.x_height = float(x_height)
+        self.content_w = int(content_w)
+        self._eq = {}
+
+    def _font_size(self, display):
+        fs = max(14.0, self.x_height * MATH_SIZE_RATIO * self.size_k)
+        return fs if display else fs * MATH_INLINE_SCALE
+
+    def equation(self, idx, display):
+        """{"mask", "base", "entry"} or {"error", "entry"} for equation idx."""
+        key = (idx, bool(display))
+        if key in self._eq:
+            return self._eq[key]
+        item = self.items[idx]
+        latex = str(item.get("latex", ""))[:80]
+        try:
+            layout = item["layout"]
+            em = max(1.0, float(layout.get("em") or 64.0))
+            sc = max(0.05, min(mathdoc.MAX_KATEX_SCALE, self._font_size(display) / em))
+            mask, base = mathdoc.layout_to_mask(layout, self.provider, scale=sc,
+                                                padding=MATH_PAD)
+            k = min(1.0, self.content_w / float(mask.width),
+                    (self.max_h / float(mask.height)) if self.max_h else 1.0)
+            if k < 1.0:                           # shrink to fit, re-drawn sharp
+                sc *= k * 0.99
+                mask, base = mathdoc.layout_to_mask(layout, self.provider, scale=sc,
+                                                    padding=MATH_PAD)
+            got = {"mask": mask, "base": base,
+                   "entry": {"latex": latex, "display": bool(display),
+                             "width": mask.width, "height": mask.height}}
+        except Exception as e:
+            got = {"error": True,
+                   "entry": {"latex": latex, "display": bool(display),
+                             "error": str(e)[:120]}}
+        self._eq[key] = got
+        return got
+
+    def piece(self, tok):
+        """One whitespace-delimited token that holds equations.
+
+        Equations and any text typed directly against them ("E," or "(x)") are
+        drawn together, left to right on one baseline, by the same glyph
+        provider. Returns {"display", "mask", "base", "entries"}.
+        """
+        runs, txt = [], ""
+        for c in tok:
+            if mathdoc.PUA <= ord(c) <= mathdoc.PUA_END:
+                if txt:
+                    runs.append(("t", txt))
+                    txt = ""
+                runs.append(("e", ord(c) - mathdoc.PUA))
+            else:
+                txt += c
+        if txt:
+            runs.append(("t", txt))
+        display = any(k == "e" and self.items[v].get("display") for k, v in runs)
+        lit = self._font_size(display) * MATH_LITERAL_EM
+        parts, entries = [], []
+        for kind, val in runs:
+            if kind == "e":
+                eq = self.equation(val, bool(self.items[val].get("display")))
+                entries.append(eq["entry"])
+                if not eq.get("error"):
+                    parts.append((eq["mask"], eq["base"]))
+                else:               # as the glyph engine does: say it failed
+                    for ch in "[maths error]":
+                        got = self.provider.glyph(ch, lit, False)
+                        if got is not None:
+                            parts.append(got)
+            else:
+                for ch in val:
+                    got = self.provider.glyph(ch, lit, False)
+                    if got is not None:
+                        parts.append(got)
+        if not parts:
+            parts = [(Image.new("L", (1, 1), 0), 0.0)]
+        mask, base = _hcat(parts, max(1, int(round(lit * 0.05))))
+        return {"display": display, "mask": mask, "base": float(base),
+                "entries": entries}
+
+
+def _strip_placeholders(text):
+    return "".join(c for c in text
+                   if not (mathdoc.PUA <= ord(c) <= mathdoc.PUA_END))
+
+
+def _check_placeholders(text, math):
+    count = len(math)
+    if count > mathdoc.MAX_KATEX_EQUATIONS:
+        raise ErukuError("Too many equations in one page (%d; the limit is %d)."
+                         % (count, mathdoc.MAX_KATEX_EQUATIONS))
+    for cp in mathdoc.has_placeholders(text):
+        if cp - mathdoc.PUA >= count:
+            raise ErukuError("The text refers to equation %d but only %d came with "
+                             "it." % (cp - mathdoc.PUA + 1, count))
+
+
+def _wrap_params(content_w, scale, cal):
+    """(max_chars, slack, output px per character) for wrapping to the page."""
+    if cal is None:
+        return (max(MIN_CHARS, int(content_w / max(1.0, PX_PER_CHAR * scale))),
+                1.25, PX_PER_CHAR * scale)
+    return (max(MIN_CHARS, int(content_w / max(1.0, cal * WRAP_HEADROOM * scale))),
+            CALIB_SLACK, cal * WRAP_HEADROOM * scale)
+
+
+def _math_rows(text, kit, content_w, scale, cal):
+    """Wrap prose that holds equations into rows.
+
+    A row is "" (blank line), a plain string (prose only, as the old path),
+    ("display", piece), or ("line", items) where items are ("w", word) and
+    ("m", piece, chars). An inline equation counts as its real width in
+    characters and is never broken. A display equation breaks the paragraph.
+    """
+    max_chars, slack, ppc = _wrap_params(content_w, scale, cal)
+    rows = []
+
+    def flush(items):
+        if not items:
+            return
+        if all(it[0] == "w" for it in items):
+            for ln in wrap_text(" ".join(it[1] for it in items), max_chars, slack):
+                rows.append(ln)
+            return
+        cur, n = [], 0
+        for it in items:
+            w = len(it[1]) if it[0] == "w" else it[2]
+            if cur and n + 1 + w > max_chars:
+                rows.append(("line", cur))
+                cur, n = [it], w
+            else:
+                cur.append(it)
+                n += w + (1 if n else 0)
+        if cur:
+            rows.append(("line", cur))
+
+    for para in (text or "").replace("\t", "    ").split("\n"):
+        if not para.strip():
+            rows.append("")
+            continue
+        items = []
+        for tok in para.split(" "):
+            if not tok:
+                continue
+            if not any(mathdoc.PUA <= ord(c) <= mathdoc.PUA_END for c in tok):
+                items.append(("w", tok))
+                continue
+            piece = kit.piece(tok)
+            if piece["display"]:
+                flush(items)
+                items = []
+                rows.append(("display", piece))
+            else:
+                items.append(("m", piece, max(1, int(np.ceil(piece["mask"].width / ppc)))))
+        flush(items)
+    return rows or [""]
+
+
+def _row_text(row):
+    if isinstance(row, str):
+        return row
+    if row[0] == "line":
+        return " ".join(it[1] for it in row[1] if it[0] == "w")
+    return ""
+
+
+def _prose_segments(style_path, style_text, words, ins, job, reps):
+    """Generate a row's prose ONCE and cut it where equations belong.
+
+    `ins` maps "number of prose words before the equation" -> equations.
+    Returns (segments, gap_widths, cancelled): segments are (strip slice,
+    baseline row) between the cuts, None where the writing failed;
+    gap_widths are the measured word spaces at the cuts (strip px), [] if
+    unknown. If the gaps cannot be found, each run between equations is
+    generated on its own instead.
+    """
+    n = len(words)
+    if n == 0:
+        return [], [], False
+    cuts = sorted(k for k in ins if 0 < k < n)
+    prose = " ".join(words)
+    img, rep = generate_line(style_path, prose, style_text, job=job)
+    rep["text"] = prose
+    reps.append(rep)
+    if rep.get("stopped") == "cancelled":
+        return None, [], True
+    if not rep["ok"] and not cuts:
+        return [None], [], False
+    gaps = None
+    if rep["ok"]:
+        ext = ink_extent(img) or (0, img.width)
+        base = strip_baseline(img)
+        if base is None:
+            base = BASE_FRAC * img.height
+        start = ext[0] if 0 in ins else 0
+        end = ext[1] if n in ins else img.width
+        if not cuts:
+            return [(img.crop((start, 0, end, img.height)), base)], [], False
+        gaps = find_word_gaps(img, prose)
+    # A failed line, or one whose gaps cannot be found, is redone run by run
+    # below; an equation is never dropped because the writing around it failed.
+    if gaps is not None:
+        bounds = [start]
+        for k in cuts:
+            bounds += [gaps[k - 1][0], gaps[k - 1][1]]
+        bounds.append(end)
+        segs = [(img.crop((bounds[2 * i], 0, bounds[2 * i + 1], img.height)), base)
+                for i in range(len(cuts) + 1)]
+        return segs, [gaps[k - 1][1] - gaps[k - 1][0] for k in cuts], False
+
+    edges = [0] + cuts + [n]
+    segs = []
+    for a, b in zip(edges, edges[1:]):
+        run = " ".join(words[a:b])
+        rimg, rrep = generate_line(style_path, run, style_text, job=job)
+        rrep["text"] = run
+        reps.append(rrep)
+        if rrep.get("stopped") == "cancelled":
+            return None, [], True
+        if not rrep["ok"]:
+            segs.append(None)
+            continue
+        x0, x1 = ink_extent(rimg) or (0, rimg.width)
+        rb = strip_baseline(rimg)
+        segs.append((rimg.crop((x0, 0, x1, rimg.height)),
+                     BASE_FRAC * rimg.height if rb is None else rb))
+    return segs, [], False
+
+
+def _compose_mixed(chunks, sp, scale, content_w):
+    """Strip slices and equation masks on one baseline -> a row's ink alpha.
+
+    chunks: ("img", strip slice, baseline) or ("eq", piece). Returns
+    {"alpha", "A" (baseline from top), "D" (below baseline), "A0" (strip
+    ascent, None if no strip), "fit", "entries"}; None if nothing to draw.
+    """
+    parts, entries = [], []
+    for c in chunks:
+        if c[0] == "blank":
+            parts.append((Image.new("L", (c[1], 1), 0), 0.0, False))
+        elif c[0] == "img":
+            s = c[1]
+            w, h = max(1, int(s.width * scale)), max(1, int(s.height * scale))
+            parts.append((_strip_alpha(s, w, h, clean=True), c[2] * scale, True))
+        else:
+            parts.append((c[1]["mask"], c[1]["base"], False))
+            entries.extend(c[1]["entries"])
+    if not parts:
+        return None
+    A = max(b for _, b, _ in parts)
+    D = max(m.height - b for m, b, _ in parts)
+    strip_asc = [b for _, b, is_strip in parts if is_strip]
+    gap = max(1, int(round(sp)))
+    W = sum(m.width for m, _, _ in parts) + gap * (len(parts) - 1)
+    canvas = Image.new("L", (max(1, W), max(1, int(np.ceil(A + D)) + 1)), 0)
+    x = 0
+    for m, b, _ in parts:
+        _paste_max(canvas, m, x, int(round(A - b)))
+        x += m.width + gap
+    fit = 1.0
+    if canvas.width > content_w:                  # never overflow the margin
+        fit = content_w / float(canvas.width)
+        canvas = canvas.resize((content_w, max(1, int(canvas.height * fit))),
+                               Image.LANCZOS)
+    return {"alpha": canvas, "A": A * fit, "D": D * fit, "fit": fit,
+            "A0": max(strip_asc) * fit if strip_asc else None, "entries": entries}
+
+
+def render(profile, text, style_path, style_text="", job=None, math=None,
+           math_font=None, math_use_profile=False, **overrides):
+    """Render text with Eruku, composed onto pages like the glyph engine.
+
+    With `math` (a list of {"display", "latex", "layout"}) the text holds one
+    private-use character per equation; they are drawn from the KaTeX layouts
+    and spliced into the handwriting (see _prose_segments).
+    """
     opts = dict(glyph_render.DEFAULTS)
     opts.update({k: v for k, v in (profile.get("settings") or {}).items()
                  if k in glyph_render.DEFAULTS})
@@ -786,19 +1639,51 @@ def render(profile, text, style_path, style_text="", job=None, **overrides):
         page_w, page_h = int(opts["width"]), None
     content_w = max(80, page_w - 2 * margin)
 
-    # Floor of MIN_CHARS even if the page is narrow or the letters large: the
-    # model smears anything much shorter, and an over-long line is merely
-    # scaled down to fit when it is composed.
-    max_chars = max(MIN_CHARS, int(content_w / max(1.0, PX_PER_CHAR * scale)))
-    lines = wrap_text(text, max_chars)
+    kit = None
+    if math is None:
+        text = _strip_placeholders(text or "")
+    elif mathdoc.has_placeholders(text):
+        _check_placeholders(text, math)
+        kit = _MathKit(profile, math, math_font, math_use_profile, x_height, content_w,
+                       max_h=None if page_h is None else page_h - 2 * margin,
+                       size_k=math_size_factor(style_path))
+
+    def make_rows(cal):
+        if kit is None:
+            return _wrap_for(text, content_w, scale, cal)
+        return _math_rows(text, kit, content_w, scale, cal)
+
+    sid = _style_id(style_path.read_bytes())
+    cal = _calib_get(sid)
+    lines = make_rows(cal)
+
+    # First render with this style: nothing says how wide it writes (15.5 px/char
+    # is one hand; 27 is another), and a mis-sized wrap is scaled down to fit --
+    # tiny handwriting. So generate a short probe from the first words, which
+    # records the style's width, and wrap the whole text again with it. The probe
+    # is cached and is reused when it happens to be a line; otherwise it costs
+    # one short generation, once per style.
+    if cal is None and sid not in _PROBE_FAILED and not is_cancelled(job):
+        probe = _probe_text([_row_text(r) for r in lines])
+        if probe:
+            set_progress(job, stage="calibrate", total=1, done=0,
+                         backend=active_backend(), model_ready=_model is not None,
+                         line=probe)
+            generate_line(style_path, probe, style_text, job=job)
+            cal = _calib_get(sid)
+            if cal is not None:
+                lines = make_rows(cal)
+            elif not is_cancelled(job):
+                _PROBE_FAILED.add(sid)      # do not pay for this failure again
     truncated = len(lines) > MAX_LINES
     lines = lines[:MAX_LINES]
 
-    to_draw = sum(1 for l in lines if l.strip())
+    to_draw = sum(1 for l in lines
+                  if (l.strip() if isinstance(l, str) else l[0] == "line"))
     set_progress(job, stage="load", total=to_draw, done=0,
                  backend=active_backend(), model_ready=_model is not None)
 
-    strips, reports = [], []
+    gen, reports = [], []
     done = 0
     cancelled = False
     for ln in lines:
@@ -806,51 +1691,170 @@ def render(profile, text, style_path, style_text="", job=None, **overrides):
             cancelled = True
             set_progress(job, stage="cancelled", done=done, total=to_draw)
             break
-        if not ln.strip():
-            strips.append(None)
+        if isinstance(ln, str) and not ln.strip():
+            gen.append({"kind": "blank"})
             continue
-        set_progress(job, stage="generate", done=done, total=to_draw, line=ln)
-        img, rep = generate_line(style_path, ln, style_text, job=job)
-        if rep.get("stopped") == "cancelled":       # Stop pressed mid-line
-            cancelled = True
-            set_progress(job, stage="cancelled", done=done, total=to_draw)
-            break
+        if not isinstance(ln, str) and ln[0] == "display":
+            gen.append({"kind": "mixed", "chunks": [("eq", ln[1])], "sp": 0.0,
+                        "centre": True, "reps": []})
+            continue
+
+        label = _row_text(ln)
+        set_progress(job, stage="generate", done=done, total=to_draw, line=label)
+        if isinstance(ln, str):
+            img, rep = generate_line(style_path, ln, style_text, job=job)
+            if rep.get("stopped") == "cancelled":       # Stop pressed mid-line
+                cancelled = True
+                set_progress(job, stage="cancelled", done=done, total=to_draw)
+                break
+            rep["text"] = ln
+            reports.append(rep)
+            gen.append({"kind": "strip", "img": img if rep["ok"] else None, "rep": rep})
+            last_rep = rep
+        else:
+            words, ins = [], {}
+            for it in ln[1]:
+                if it[0] == "w":
+                    words.append(it[1])
+                else:
+                    ins.setdefault(len(words), []).append(it[1])
+            reps = []
+            segs, gapw, stop = _prose_segments(style_path, style_text, words, ins,
+                                               job, reps)
+            reports.extend(reps)
+            if stop:
+                cancelled = True
+                set_progress(job, stage="cancelled", done=done, total=to_draw)
+                break
+            cuts = sorted(k for k in ins if 0 < k < len(words))
+            chunks = [("eq", p) for p in ins.get(0, [])]
+            edges = [0] + cuts + [len(words)]
+            for i, seg in enumerate(segs):
+                if seg is not None:
+                    chunks.append(("img", seg[0], seg[1]))
+                else:       # failed writing: leave the space it would have taken
+                    n_ch = len(" ".join(words[edges[i]:edges[i + 1]]))
+                    chunks.append(("blank", max(1, int(n_ch * (cal or PX_PER_CHAR) * scale))))
+                if i < len(cuts):
+                    chunks += [("eq", p) for p in ins[cuts[i]]]
+            if words:
+                chunks += [("eq", p) for p in ins.get(len(words), [])]
+            if gapw:
+                sp = min(max(float(np.median(gapw)) * scale, 0.4 * x_height),
+                         0.9 * x_height)
+            else:
+                sp = max(0.3 * x_height, opts["word_space"] * x_height)
+            gen.append({"kind": "mixed", "chunks": chunks, "sp": sp,
+                        "centre": False, "reps": reps})
+            last_rep = reps[-1] if reps else {"ok": True}
         done += 1
         set_progress(job, stage="generate", done=done, total=to_draw,
-                     line=ln, last_ok=rep["ok"], cached=rep.get("cached", False))
-        rep["text"] = ln
-        reports.append(rep)
-        strips.append(img if rep["ok"] else None)
+                     line=label, last_ok=last_rep["ok"],
+                     cached=last_rep.get("cached", False))
 
+    # Compose each row into an ink alpha. Rows are not all one strip tall: a
+    # fraction makes a row taller, and then it takes extra line slots so the
+    # lines after it stay on the paper's rules.
+    strip_h = max(1, int(STRIP_H * scale))
+    rows, bases, math_out = [], [], []
+    for g in gen:
+        if g["kind"] == "blank":
+            rows.append({"alpha": None, "slots": 1, "dy": 0, "x": 0})
+        elif g["kind"] == "strip":
+            if g["img"] is None:
+                rows.append({"alpha": None, "slots": 1, "dy": 0, "x": 0})
+                continue
+            h = strip_h
+            w = max(1, int(g["img"].width * scale))
+            fit = 1.0
+            if w > content_w:                     # never overflow the margin
+                fit = content_w / w
+                h = max(1, int(h * fit))
+                w = content_w
+            g["rep"]["scale"] = round(fit, 3)
+            rows.append({"alpha": _strip_alpha(g["img"], w, h, clean=kit is not None),
+                         "slots": 1, "dy": 0, "x": 0})
+        else:
+            c = _compose_mixed(g["chunks"], g["sp"], scale, content_w)
+            if c is None:
+                rows.append({"alpha": None, "slots": 1, "dy": 0, "x": 0})
+                continue
+            for r in g["reps"]:
+                r["scale"] = round(c["fit"], 3)
+            if c["A0"] is not None:
+                bases.append(c["A0"])
+            math_out.extend(c["entries"])
+            x = max(0, (content_w - c["alpha"].width) // 2) if g["centre"] else 0
+            rows.append({"alpha": c["alpha"], "slots": 1, "dy": 0, "x": x,
+                         "mixed": c, "centre": g["centre"]})
+    default_asc = float(np.median(bases)) if bases else BASE_FRAC * strip_h
+    fixed_lpp = (None if page_h is None
+                 else max(1, int((page_h - 2 * margin) // line_h)))
+    for r in rows:
+        c = r.get("mixed")
+        if c is None:
+            continue
+        while True:
+            a0 = c["A0"] if c["A0"] is not None else default_asc
+            up = max(0.0, c["A"] - a0)
+            down = max(0.0, c["D"] - (max(strip_h, line_h) - a0))
+            # An equation that sticks out gets a little air beyond its own
+            # extent, so it never touches the neighbouring lines. The baseline
+            # itself stays a whole number of slots down, on the paper's rule.
+            air = 0.2 * line_h
+            up_slots = int(np.ceil((up + air) / line_h - 1e-9)) if up > 0 else 0
+            down_slots = int(np.ceil((down + air) / line_h - 1e-9)) if down > 0 else 0
+            slots = 1 + up_slots + down_slots
+            if fixed_lpp is None or slots <= fixed_lpp or c["A"] + c["D"] < 8:
+                break
+            # Taller than a page: scale the whole row down, aspect kept.
+            al = c["alpha"]
+            f = 0.92
+            c["alpha"] = al.resize((max(1, int(al.width * f)), max(1, int(al.height * f))),
+                                   Image.LANCZOS)
+            c["A"] *= f
+            c["D"] *= f
+            if c["A0"] is not None:
+                c["A0"] *= f
+        r["alpha"] = c["alpha"]
+        if r["centre"]:
+            r["x"] = max(0, (content_w - c["alpha"].width) // 2)
+        r["slots"] = slots
+        r["dy"] = up_slots * line_h - up
+
+    total_slots = sum(r["slots"] for r in rows) + max(0, len(lines) - len(rows))
     if page_h is None:
-        page_h = int(margin * 2 + max(1, len(lines)) * line_h)
+        page_h = int(margin * 2 + max(1, total_slots) * line_h)
     lines_per_page = max(1, int((page_h - 2 * margin) // line_h))
+
+    # Paginate by slots: a tall row moves whole to the next page.
+    page_rows, cur, used = [], [], 0
+    for r in rows:
+        r["slots"] = min(r["slots"], lines_per_page)
+        if cur and used + r["slots"] > lines_per_page:
+            page_rows.append(cur)
+            cur, used = [], 0
+        cur.append((used, r))
+        used += r["slots"]
+    page_rows.append(cur)
 
     paper_rgb = glyph_render.PAPER_COLORS.get(opts["paper"], (255, 255, 255))
     ink_rgb = glyph_render._hex_to_rgb(glyph_render.resolve_ink(opts))
     pages = []
-    for start in range(0, max(1, len(strips)), lines_per_page):
-        chunk = strips[start:start + lines_per_page]
+    for chunk in page_rows:
         page = glyph_render._paper((page_w, page_h), opts["paper"], x_height,
-                                   margin, line_h, len(chunk))
+                                   margin, line_h,
+                                   sum(r["slots"] for _, r in chunk))
         if opts["paper"] == "transparent":
             page = Image.new("RGBA", (page_w, page_h), (0, 0, 0, 0))
-        for i, strip in enumerate(chunk):
-            if strip is None:
+        for slot, r in chunk:
+            if r["alpha"] is None:
                 continue
-            h = max(1, int(STRIP_H * scale))
-            w = max(1, int(strip.width * scale))
-            if w > content_w:                     # never overflow the margin
-                h = max(1, int(h * content_w / w))
-                w = content_w
-            s = strip.resize((w, h), Image.LANCZOS)
-            # The model returns dark-on-white; convert luminance to an alpha
-            # mask so the ink colour and paper choice still apply.
-            lum = np.asarray(s.convert("L")).astype(np.float32) / 255.0
-            alpha = Image.fromarray((np.clip(1.0 - lum, 0, 1) * 255).astype(np.uint8), "L")
-            layer = Image.new("RGB", (w, h), ink_rgb)
-            y = int(margin + i * line_h)
-            page.paste(layer, (margin, y), alpha)
+            a = r["alpha"]
+            # The model returns dark-on-white; the alpha is its ink, so the ink
+            # colour and paper choice still apply.
+            layer = Image.new("RGB", a.size, ink_rgb)
+            page.paste(layer, (margin + r["x"], int(margin + slot * line_h + r["dy"])), a)
         pages.append(page)
 
     if not cancelled:
@@ -859,7 +1863,7 @@ def render(profile, text, style_path, style_text="", job=None, **overrides):
     set_progress(job, stage="cancelled" if cancelled else "done",
                  done=done, total=to_draw)
     # Only the lines that actually ran should be reported or laid out.
-    lines = lines[:len(strips)]
+    lines = lines[:len(gen)]
     return {
         "pages": pages or [Image.new("RGB", (page_w, page_h or 400), paper_rgb)],
         "lines": len(lines),
@@ -871,6 +1875,7 @@ def render(profile, text, style_path, style_text="", job=None, **overrides):
         "seconds": round(sum(r.get("seconds", 0) for r in reports), 1),
         "missing": [],
         "substituted": [],
+        "math": math_out,
     }
 
 
@@ -1196,7 +2201,7 @@ def verify_style(strip, text="The quick brown fox jumps over"):
     try:
         strip.save(path)
         t0 = time.time()
-        gen = _local_generate(Path(path), text, "") if active_backend() == "local"             else generate_line(Path(path), text, "", use_cache=False)[0]
+        gen = _generate_raw(Path(path), text, "")[0]
         rep = inspect_output(gen, text)
         a = np.asarray(gen.convert("L")).astype(np.float32)
         rep["darkest"] = float(a.min())

@@ -1,0 +1,21 @@
+{
+  "_comment": "Real layouts captured from the browser with extractKatexGlyphs() (web/katexglyphs.js), numbers rounded to 0.1px. KaTeX can only be measured in a browser, so tests that need a layout use these instead of inventing one.",
+  "inline": {"latex": "\\lambda_1 = 3", "display": false, "width": 189.9, "height": 85.6, "em": 64,
+    "glyphs": [
+      {"char": "λ", "x": 0, "y": 0, "baseline": 68.8, "w": 33.5, "h": 85.6, "fontSize": 77.4, "italic": true, "font": "KaTeX_Math"},
+      {"char": "1", "x": 33.5, "y": 32.4, "baseline": 80.4, "w": 27.1, "h": 60, "fontSize": 54.2, "italic": false, "font": "KaTeX_Main"},
+      {"char": "=", "x": 86, "y": 0, "baseline": 68.8, "w": 43.7, "h": 85.6, "fontSize": 77.4, "italic": false, "font": "KaTeX_Main"},
+      {"char": "3", "x": 151.2, "y": 0, "baseline": 68.8, "w": 38.7, "h": 85.6, "fontSize": 77.4, "italic": false, "font": "KaTeX_Main"}
+    ],
+    "rules": [], "stretches": [], "boxes": []},
+  "display": {"latex": "x = \\frac{a+b}{2}", "display": true, "width": 295.2, "height": 159.3, "em": 64,
+    "glyphs": [
+      {"char": "x", "x": 0, "y": 37.4, "baseline": 106.2, "w": 34.4, "h": 85.6, "fontSize": 77.4, "italic": true, "font": "KaTeX_Math"},
+      {"char": "=", "x": 55.9, "y": 37.4, "baseline": 106.2, "w": 43.7, "h": 85.6, "fontSize": 77.4, "italic": false, "font": "KaTeX_Main"},
+      {"char": "2", "x": 188.8, "y": 90.5, "baseline": 159.3, "w": 38.7, "h": 85.6, "fontSize": 77.4, "italic": false, "font": "KaTeX_Main"},
+      {"char": "a", "x": 130.4, "y": -15, "baseline": 53.8, "w": 38.7, "h": 85.6, "fontSize": 77.4, "italic": true, "font": "KaTeX_Math"},
+      {"char": "+", "x": 186.3, "y": -15, "baseline": 53.8, "w": 43.7, "h": 85.6, "fontSize": 77.4, "italic": false, "font": "KaTeX_Main"},
+      {"char": "b", "x": 247.2, "y": -15, "baseline": 53.8, "w": 38.7, "h": 85.6, "fontSize": 77.4, "italic": true, "font": "KaTeX_Math"}
+    ],
+    "rules": [{"x": 130.4, "y": 86, "w": 155.5, "h": 2.4}], "stretches": [], "boxes": []}
+}

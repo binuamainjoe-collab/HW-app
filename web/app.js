@@ -597,56 +597,130 @@ onPick("styleCamera", uploadStyle);
 /* ----------------------------------------------------------------- maths */
 let MATH_TIMER = null;
 
+const MAX_MATH_EQUATIONS = 400;     // one render; the server refuses more
+const PLACEHOLDER_BASE = 0xE000;    // equation i is written as this + i
+
+/* Everything the Generate tab needs to know about the maths in `raw`.
+   The server finds the equations, KaTeX checks and measures each one, and
+   every good equation is swapped for one private-use character. Returns
+     text     what to send as the text
+     math     [{display, latex, layout}], entry i belongs to chr(0xE000 + i)
+     items    every equation found, with ok/detail, for the panel
+     problems anything else worth telling the user (stray $, text too long)
+   An equation KaTeX rejects stays in `text` exactly as typed. */
+async function prepareGenerateMaths(raw) {
+  // The private-use area is ours; anything already there would be mistaken
+  // for an equation.
+  const clean = String(raw || "").replace(/[\uE000-\uF8FF]/g, "");
+  const out = { text: clean, math: [], items: [], problems: [] };
+  if (clean.indexOf("$") < 0 && clean.indexOf("\\") < 0) return out;
+  if (typeof katex === "undefined" || typeof extractKatexGlyphs === "undefined") {
+    throw new Error("The equation checker has not loaded. Reload the page and try again.");
+  }
+  const r = await api("/api/math/scan", {
+    method: "POST",
+    body: { text: clean, previews: false, engine: "katex" },
+  });
+  (r.problems || []).forEach((p) => {
+    if (p.kind === "too_long") throw new Error(p.detail);
+    if (p.kind !== "empty") out.problems.push(p);
+  });
+  const segs = (r.segments || []).filter((sg) => sg.latex);
+  if (segs.length > MAX_MATH_EQUATIONS) {
+    throw new Error(`This text has ${segs.length} equations; one render can hold at most `
+      + `${MAX_MATH_EQUATIONS}. Please split the text into parts.`);
+  }
+  // Scan offsets count code points; JavaScript strings count UTF-16 units.
+  const cps = Array.from(clean);
+  const parts = [];
+  let last = 0;
+  for (const sg of segs) {
+    parts.push(cps.slice(last, sg.start).join(""));
+    const item = { latex: sg.latex, display: !!sg.display, ok: false, detail: "" };
+    const v = katexCheck(sg.latex, sg.display);
+    if (!v.ok) {
+      item.detail = v.detail;
+    } else {
+      try {
+        const layout = extractKatexGlyphs(sg.latex, sg.display);
+        item.ok = true;
+        parts.push(String.fromCodePoint(PLACEHOLDER_BASE + out.math.length));
+        out.math.push({ display: item.display, latex: sg.latex, layout });
+      } catch (e) {
+        item.detail = String((e && e.message) || e);
+      }
+    }
+    if (!item.ok) parts.push(cps.slice(sg.start, sg.end).join(""));
+    out.items.push(item);
+    last = sg.end;
+  }
+  parts.push(cps.slice(last).join(""));
+  out.text = parts.join("");
+  return out;
+}
+
 function renderMathReport(r) {
   const panel = $("mathPanel");
-  if (!r || !r.count) { panel.classList.add("hidden"); return; }
+  const items = (r && r.items) || [];
+  const extra = (r && r.problems) || [];
+  if (!items.length && !extra.length) { panel.classList.add("hidden"); return; }
   panel.classList.remove("hidden");
-  const bad = r.problems.length > 0;
+  const broken = items.filter((it) => !it.ok);
+  const bad = broken.length > 0 || extra.length > 0;
+  const nDisplay = items.filter((it) => it.display).length;
   const badge = $("mathVerdict");
   badge.textContent = bad ? "check equations" : "equations ok";
   badge.className = "an-badge " + (bad ? "warn" : "pass");
-  $("mathSummary").textContent =
-    `${r.count} equation${r.count > 1 ? "s" : ""} found `
-    + `(${r.display_count} display, ${r.inline_count} inline)`
-    + (bad ? " — see below before generating." : ", all understood.");
+  $("mathSummary").textContent = items.length
+    ? `${items.length} equation${items.length > 1 ? "s" : ""} found `
+      + `(${nDisplay} display, ${items.length - nDisplay} inline)`
+      + (broken.length ? ` — ${broken.length} will be written as plain text.`
+                       : ", all understood.")
+    : "Something looks wrong with the equations.";
 
   const probs = $("mathProblems");
   probs.innerHTML = "";
-  r.problems.forEach((p) => {
-    const li = el("div", p.kind === "unsupported" ? "warn" : "fail");
-    li.textContent = `${p.where}: ${p.detail}`;
+  broken.forEach((it) => {
+    const li = el("div", "fail");
+    li.textContent = `This equation has a mistake and will be written out as plain text: `
+      + `${it.latex} (${it.detail})`;
+    probs.appendChild(li);
+  });
+  extra.forEach((p) => {
+    const li = el("div", "warn");
+    li.textContent = `${p.where ? p.where + ": " : ""}${p.detail}`;
     probs.appendChild(li);
   });
 
   const box = $("mathPreviews");
   box.innerHTML = "";
-  (r.segments || []).forEach((sg) => {
-    const row = el("div", "math-row");
-    row.appendChild(el("span", "pill", sg.display ? "display" : "inline"));
-    if (sg.preview) {
-      const img = new Image();
-      img.src = sg.preview;
-      img.alt = sg.latex;
-      row.appendChild(img);
-    }
-    row.appendChild(el("code", null, sg.latex));
+  items.forEach((it) => {
+    const row = el("div", "math-row" + (it.ok ? "" : " bad"));
+    row.appendChild(el("span", "pill", it.display ? "display" : "inline"));
+    row.appendChild(el("code", null, it.latex));
+    row.appendChild(el("span", "small", it.ok ? "understood" : "has a mistake"));
     box.appendChild(row);
   });
 }
 
+let MATH_SCAN_SEQ = 0;
 async function scanMaths() {
   const text = $("genText").value || "";
+  const seq = ++MATH_SCAN_SEQ;
   // Only bother the server when the text could contain LaTeX at all.
   if (text.indexOf("$") < 0 && text.indexOf("\\") < 0) {
     $("mathPanel").classList.add("hidden");
     return;
   }
   try {
-    renderMathReport(await api("/api/math/scan", {
-      method: "POST",
-      body: { text, previews: true, profile: S.profile ? S.profile.id : null },
-    }));
-  } catch (_) { /* the pre-flight must never block typing */ }
+    const r = await prepareGenerateMaths(text);
+    if (seq === MATH_SCAN_SEQ) renderMathReport(r);   // a newer keystroke wins
+  } catch (err) {
+    // The pre-flight must never block typing, but a limit is worth saying.
+    if (seq === MATH_SCAN_SEQ) {
+      renderMathReport({ items: [], problems: [{ detail: err.message }] });
+    }
+  }
 }
 
 $("genText").addEventListener("input", () => {
@@ -1069,7 +1143,21 @@ function genOpts(format) {
   o.page = $("cPage").value;
   o.width = 1100;
   o.seed = S.seed == null ? 1 : S.seed;
+  o.math_font = $("mathFont").value || "";
+  o.math_use_profile = $("mathHand").checked;
   return o;
+}
+
+/* The request body: the options with the equations swapped for placeholders.
+   `opts` keeps the typed text, so "is the preview still current" checks do
+   not depend on how the maths was cut up. */
+function withMaths(opts, prep) {
+  return Object.assign({}, opts, { text: prep.text, math: prep.math });
+}
+
+function mathNote(prep) {
+  const n = prep.items.filter((it) => !it.ok).length;
+  return n ? ` · ${n} equation${n > 1 ? "s" : ""} had a mistake and ${n > 1 ? "were" : "was"} written as plain text` : "";
 }
 
 /* Only one render at a time: a second GPU job would make Stop cancel the
@@ -1093,13 +1181,14 @@ async function generate() {
   setRenderBusy(true);
   try {
     const opts = genOpts("json");
+    const prep = await prepareGenerateMaths(opts.text);
     if (opts.engine === "eruku") {
       msg($("genMsg"), "Generating with Eruku…", "busy");
       eaStart(opts.job);
     } else {
       msg($("genMsg"), "Rendering…", "busy");
     }
-    const r = await api(`/api/profiles/${pid}/render`, { method: "POST", body: opts });
+    const r = await api(`/api/profiles/${pid}/render`, { method: "POST", body: withMaths(opts, prep) });
     // The profile was switched while this was rendering: drop the result.
     if (!S.profile || S.profile.id !== pid) return;
     const box = $("genPreview");
@@ -1112,21 +1201,37 @@ async function generate() {
     if (r.engine === "eruku") {
       note += ` · ${r.seconds}s`;
       if (r.cached_lines) note += ` (${r.cached_lines} from cache)`;
-      if (r.cancelled) { note += ` · stopped early — showing the ${r.lines} line(s) that finished`; bad = true; }
+      if (r.cancelled) {
+        note += ` · you pressed Stop, so the page shows the ${r.lines} line(s) that had finished`;
+        bad = true;
+      }
       if (r.truncated) { note += ` · truncated to the line limit`; bad = true; }
       if (r.failed_lines) {
-        const why = (r.reports || []).filter((x) => !x.ok).map((x) =>
-          x.smeared ? "came out as an unreadable smear"
-          : x.px_per_char > 40 ? "ran far past the text"
-          : x.ink < 0.01 ? "came out blank" : "was cut short");
-        note += ` · ${r.failed_lines} line(s) rejected: ${[...new Set(why)].join(", ")}.`
-             + ` Usually the style reference — check the strip on the Eruku tab is one clear line of your handwriting.`;
+        const reps = (r.reports || []).filter((x) => !x.ok);
+        const isStopped = (x) => x.stopped === "token_cap" || x.stopped === "time_limit";
+        const stopped = reps.filter(isStopped);
+        const other = reps.filter((x) => !isStopped(x));
+        if (stopped.length) {
+          note += ` · ${stopped.length} line(s) were left blank because the model could not finish`
+               + ` writing them${stopped.some((x) => x.stopped === "time_limit") ? " in time" : ""}.`
+               + ` Try rewording those lines, or make them a bit longer.`;
+        }
+        if (other.length) {
+          const why = other.map((x) =>
+            x.smeared ? "came out as an unreadable smear"
+            : x.px_per_char > 40 ? "ran far past the text"
+            : x.ink < 0.01 ? "came out blank" : "was cut short");
+          note += ` · ${other.length} line(s) rejected: ${[...new Set(why)].join(", ")}.`
+               + ` Usually the style reference — check the strip on the Eruku tab is one clear line of your handwriting.`;
+        }
         bad = true;
       }
     } else {
       if (r.substituted.length) note += ` · substituted from other case: ${r.substituted.join(" ")}`;
       if (r.missing.length) { note += ` · not in profile, skipped: ${r.missing.join(" ")}`; bad = true; }
     }
+    const mn = mathNote(prep);
+    if (mn) { note += mn; bad = true; }
     msg($("genMsg"), note, bad ? "err" : "ok");
   } catch (err) {
     msg($("genMsg"), err.message, "err");
@@ -1199,17 +1304,19 @@ async function downloadPdf() {
   setRenderBusy(true);
   try {
     const opts = genOpts("pdf");
+    const prep = await prepareGenerateMaths(opts.text);
     if (opts.engine === "eruku") {
       msg($("genMsg"), "Preparing the PDF with Eruku…", "busy");
       eaStart(opts.job);
     } else {
       msg($("genMsg"), "Preparing the PDF…", "busy");
     }
-    const blob = await api(`/api/profiles/${pid}/render`, { method: "POST", body: opts });
+    const blob = await api(`/api/profiles/${pid}/render`, { method: "POST", body: withMaths(opts, prep) });
     const url = URL.createObjectURL(blob);
     saveUrl(url, "handwriting.pdf");
     setTimeout(() => URL.revokeObjectURL(url), 30000);
-    msg($("genMsg"), "Saved 1 file: handwriting.pdf.", "ok");
+    const mn = mathNote(prep);
+    msg($("genMsg"), "Saved 1 file: handwriting.pdf." + mn, mn ? "err" : "ok");
   } catch (err) {
     msg($("genMsg"), err.message, "err");
   } finally {

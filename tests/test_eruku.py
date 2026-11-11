@@ -7,6 +7,7 @@ except the single remote request is verified here. The degenerate-output
 detector is checked against the two real fixtures captured from the live Space
 -- one healthy render and one that echoed the style text and faded out.
 """
+import os
 import shutil
 import sys
 from pathlib import Path
@@ -397,6 +398,131 @@ def main():
     check("job threads through generate_line and _local_generate, optionally",
           all(_inspect.signature(f).parameters["job"].default is None
               for f in (eruku.generate_line, eruku._local_generate)))
+
+    print("\n6d. One generation at a time, safe cache, calibration (no GPU)")
+    import tempfile
+    import threading
+    import time as _time
+    check("a free slot is taken by a live job",
+          eruku._acquire_slot("t_free") and (eruku._gen_lock.release() or True))
+    eruku._gen_lock.acquire()
+    eruku.set_progress("t_wait", stage="generate")
+    threading.Timer(0.4, eruku.cancel_job, args=("t_wait",)).start()
+    t0 = _time.time()
+    got = eruku._acquire_slot("t_wait")
+    eruku._gen_lock.release()
+    check("a cancelled job stops waiting for the slot and never starts",
+          got is False and _time.time() - t0 < 3, "%.1fs" % (_time.time() - t0))
+    eruku.set_progress("t_pre", stage="generate")
+    eruku.cancel_job("t_pre")
+    check("a job cancelled before its turn does not take the slot",
+          eruku._acquire_slot("t_pre") is False and eruku._gen_lock.acquire(blocking=False)
+          and (eruku._gen_lock.release() or True))
+
+    old_dir = eruku.CACHE_DIR
+    old_calib = eruku.CALIB_PATH
+    tmpd = Path(tempfile.mkdtemp(dir=str(OUT)))
+    eruku.CACHE_DIR = tmpd
+    eruku.CALIB_PATH = tmpd / "calibration.json"
+    try:
+        p = tmpd / "x.png"
+        check("cache write leaves no temp file", eruku._cache_put(p, fake_strip(200))
+              and not list(tmpd.glob("*.tmp")))
+        check("cache read round-trips", eruku._cache_get(p) is not None
+              and eruku._cache_get(p).size == (200, 64))
+        p.write_bytes(b"\x89PNG half a file")
+        check("a corrupt cached file is a miss and is deleted",
+              eruku._cache_get(p) is None and not p.exists())
+        check("a missing cached file is a miss", eruku._cache_get(tmpd / "nope.png") is None)
+        for i in range(6):
+            fp = tmpd / ("f%d.png" % i)
+            fake_strip(300).save(fp)
+            os.utime(fp, (1000 + i, 1000 + i))
+        sizes = {q.name: q.stat().st_size for q in tmpd.glob("f*.png")}
+        keep = sizes["f4.png"] + sizes["f5.png"]
+        eruku.sweep_cache(max_bytes=keep)
+        left = sorted(q.name for q in tmpd.glob("f*.png"))
+        check("sweep deletes the oldest first until under the limit",
+              left == ["f4.png", "f5.png"], str(left))
+        stale = tmpd / "old.tmp"
+        stale.write_bytes(b"x")
+        os.utime(stale, (1000, 1000))
+        eruku.sweep_cache(max_bytes=10 ** 9)
+        check("sweep removes abandoned temp files", not stale.exists())
+
+        check("no calibration before any observation", eruku._calib_get("sty") is None)
+        for v in (20.0, 30.0, 26.0):
+            eruku._calib_add("sty", v)
+        check("calibration is the median of observations", eruku._calib_get("sty") == 26.0,
+              str(eruku._calib_get("sty")))
+        for v in [40.0] * 12:
+            eruku._calib_add("sty", v)
+        check("only the last CALIB_KEEP observations count", eruku._calib_get("sty") == 40.0)
+        check("an implausible observation is ignored",
+              eruku._calib_add("sty", 400.0) is False and eruku._calib_get("sty") == 40.0)
+        check("calibration file is valid JSON and styles are independent",
+              eruku._calib_get("other") is None and not list(tmpd.glob("calibration.*.tmp")))
+        eruku.CALIB_PATH.write_text("{not json", encoding="utf-8")
+        check("a corrupt calibration file reads as empty", eruku._calib_get("sty") is None)
+    finally:
+        eruku.CACHE_DIR = old_dir
+        eruku.CALIB_PATH = old_calib
+        shutil.rmtree(tmpd, ignore_errors=True)
+
+    check("direct cache key is unchanged, carrier key differs",
+          eruku._cache_key(b"s", "Hi", "") != eruku._cache_key(b"s", "Hi", "", "carrier1")
+          and eruku._cache_key(b"s", "Hi", "") == eruku._cache_key(b"s", "Hi", "", ""))
+    check("token cap follows a calibrated wide style",
+          eruku.max_tokens_for("x" * 43, 40.0) > eruku.max_tokens_for("x" * 43)
+          and eruku.max_tokens_for("x" * 43, 27.0) >= 149 * 1.3
+          and eruku.max_tokens_for("x" * 43, 5.0) == eruku.max_tokens_for("x" * 43))
+    wide = eruku._wrap_for("one two three four five six seven eight nine ten eleven twelve",
+                           1060, 1.7, 27.0)
+    narrow = eruku._wrap_for("one two three four five six seven eight nine ten eleven twelve",
+                             1060, 1.7, None)
+    check("a wide calibrated style wraps to shorter lines",
+          max(map(len, wide)) < max(map(len, narrow)), "%r vs %r" % (wide, narrow))
+    check("calibrated lines fit the page without shrinking below 0.85",
+          all(len(l) * 27.0 * 1.7 <= 1060 / 0.85 for l in wide), repr(wide))
+    check("probe is a few words, at least MIN_CHARS",
+          len(eruku._probe_text(["The morning train was late again so I"])) >= eruku.MIN_CHARS
+          and eruku._probe_text(["short"]) is None)
+
+    print("\n6e. Word gaps in a strip (synthetic, no GPU)")
+
+    def word_strip(widths, gaps, w=1200, h=64, intra=None):
+        """Black blocks for words separated by white gaps; `intra` = {word: split_x}."""
+        img = Image.new("RGB", (w, h), "white")
+        dr = ImageDraw.Draw(img)
+        x, spans = 20, []
+        for i, wd in enumerate(widths):
+            if intra and i in intra:
+                a, b = intra[i]               # (first piece, hole) -> piece, hole, piece
+                dr.rectangle([x, 20, x + a, 44], fill=(20, 20, 20))
+                dr.rectangle([x + a + b, 20, x + wd, 44], fill=(20, 20, 20))
+            else:
+                dr.rectangle([x, 20, x + wd, 44], fill=(20, 20, 20))
+            spans.append((x, x + wd))
+            x += wd + (gaps[i] if i < len(gaps) else 0)
+        return img, spans
+
+    img, spans = word_strip([100, 150, 80, 120], [40, 45, 38])
+    g = eruku.find_word_gaps(img, "alpha bravo cat delta")
+    check("exact match: one gap per space", g is not None and len(g) == 3, str(g))
+    check("gaps fall between the blocks",
+          g is not None and all(spans[i][1] < g[i][0] and g[i][1] <= spans[i + 1][0] + 1
+                                for i in range(3)), str(g))
+    img, spans = word_strip([220, 150, 120], [40, 45], intra={0: (90, 8)})
+    g = eruku.find_word_gaps(img, "sixteen bravo cat")
+    check("an intra-word hole is not taken for a space",
+          g is not None and len(g) == 2 and g[0][0] >= spans[0][1], str(g))
+    img, _ = word_strip([100, 150, 80], [40, 2])
+    check("fewer gaps than spaces returns None",
+          eruku.find_word_gaps(img, "alpha bravo cat") is None)
+    check("a single word returns an empty list",
+          eruku.find_word_gaps(img, "alpha") == [] and eruku.find_word_gaps(img, "  ") == [])
+    check("a blank strip returns None",
+          eruku.find_word_gaps(Image.new("RGB", (600, 64), "white"), "a b") is None)
 
     print("\n7. Status reporting")
     st = eruku.status()

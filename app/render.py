@@ -12,6 +12,7 @@ Naturalness comes from three cheap tricks, not from a model:
 """
 import io
 import math
+import math as _math    # render() has a `math` parameter that shadows the module
 import random
 import re
 
@@ -48,7 +49,7 @@ PAPER_COLORS = {
 DARK_PAPERS = {"notebook", "blackboard"}
 
 DEFAULTS = {
-    "x_height": 34,
+    "x_height": 22,
     "tracking": 0.10,
     "word_space": 0.55,
     "line_height": 2.9,
@@ -309,7 +310,8 @@ def _paper(size, kind, unit, margin, line_h, n_lines):
     return img
 
 
-def render(profile, text, font_path=None, render_math=True, **overrides):
+def render(profile, text, font_path=None, render_math=True, math=None,
+           math_font=None, math_use_profile=False, **overrides):
     """Render `text` in the profile's handwriting. Returns pages + a report.
 
     With `font_path`, a handwriting font stands in for captured glyphs. Layout,
@@ -336,7 +338,7 @@ def render(profile, text, font_path=None, render_math=True, **overrides):
             step += rule_mm * MM
         line_h = step
         top = 3.0 * MM
-        n = math.ceil((margin + unit - top) / step)
+        n = _math.ceil((margin + unit - top) / step)
         baseline0 = top + n * step
 
     if opts["page"] in PAGE_PRESETS:
@@ -360,7 +362,14 @@ def render(profile, text, font_path=None, render_math=True, **overrides):
     # Equations become private-use glyphs the bank can draw, so wrapping,
     # line breaking and pagination below need no special cases.
     math_report = []
-    if render_math:
+    if math is not None:
+        # Equations already laid out by KaTeX in the browser: text holds one
+        # private-use character per equation (see mathdoc.prepare_katex).
+        from . import mathdoc
+        provider = mathdoc.make_provider(profile, math_font, math_use_profile)
+        text, bank, math_report = mathdoc.prepare_katex(
+            text, math, bank, unit, provider)
+    elif render_math:
         from . import mathdoc
         text, bank, math_report = mathdoc.prepare(text, bank, unit)
 
