@@ -25,10 +25,12 @@ import hashlib
 import io
 import json
 import os
+import random
 import statistics
 import threading
 import time
 import uuid
+import zlib
 
 import numpy as np
 from pathlib import Path
@@ -89,7 +91,15 @@ _sweep_state = {"done": False, "writes": 0}
 CALIB_KEEP = 12                 # observations kept per style (median of these)
 CALIB_STYLES = 200              # styles remembered in the file
 CALIB_RANGE = (8.0, 45.0)       # observations outside this are not trusted
-WRAP_HEADROOM = 1.08            # lines vary +-8%: wrap a little narrower
+# Below 1.0 on purpose: wrap as if lines were 5% narrower than measured.
+# Tidied widths vary about +-6% line to line, so wrapping exactly at the
+# measured median left a 44-character sentence one character short of fitting
+# whenever the median drifted up a little. A row that comes out too wide is
+# shrunk to fit, and a shrink under about 10% is invisible.
+WRAP_HEADROOM = 0.95
+TIDY_SUFFIX = "-tidy"           # calibration key: tidied width / raw width of good lines
+TIDY_RANGE = (0.5, 1.05)        # ratios outside this are not trusted
+TIDY_DEFAULT_RATIO = 0.83       # until a style has recorded one: median of 12 real lines (0.75-0.87)
 CALIB_SLACK = 1.10              # _rebalance may overshoot a calibrated line by this
 CALIB_PATH = CACHE_DIR / "calibration.json"
 _calib_lock = threading.Lock()
@@ -822,9 +832,9 @@ def _calib_get(style_id):
     return round(statistics.median(obs[-CALIB_KEEP:]), 2) if obs else None
 
 
-def _calib_add(style_id, px_per_char):
+def _calib_add(style_id, px_per_char, rng=CALIB_RANGE):
     """Record one observation (atomic file replace). False if not trusted."""
-    if not CALIB_RANGE[0] <= px_per_char <= CALIB_RANGE[1]:
+    if not rng[0] <= px_per_char <= rng[1]:
         return False
     with _calib_lock:
         data = _calib_read()
@@ -846,6 +856,12 @@ def _calib_add(style_id, px_per_char):
                 pass
             return False
     return True
+
+
+def _tidy_ratio(style_id):
+    """Tidied width / raw width for this style, or the default before any line."""
+    r = _calib_get(style_id + TIDY_SUFFIX)
+    return r if r is not None and TIDY_RANGE[0] <= r <= TIDY_RANGE[1] else TIDY_DEFAULT_RATIO
 
 
 def style_calibration(style_path):
@@ -1177,14 +1193,18 @@ def wrap_text(text, max_chars, slack=1.25):
     return lines or [""]
 
 
-def _wrap_for(text, content_w, scale, cal):
-    """Wrap to the page using the style's calibrated px/char (default if None)."""
+def _wrap_for(text, content_w, scale, cal, ratio=TIDY_DEFAULT_RATIO):
+    """Wrap to the page using the style's calibrated px/char (default if None).
+
+    `cal` is the width of a raw line; rows are tidied before they are placed
+    (see tidy_line), so they come out `ratio` as wide.
+    """
     if cal is None:
         max_chars = max(MIN_CHARS, int(content_w / max(1.0, PX_PER_CHAR * scale)))
         return wrap_text(text, max_chars)
     # Floor of MIN_CHARS even if the page is narrow or the letters large: the
     # model smears anything much shorter.
-    max_chars = max(MIN_CHARS, int(content_w / max(1.0, cal * WRAP_HEADROOM * scale)))
+    max_chars = max(MIN_CHARS, int(content_w / max(1.0, cal * ratio * WRAP_HEADROOM * scale)))
     return wrap_text(text, max_chars, slack=CALIB_SLACK)
 
 
@@ -1278,6 +1298,128 @@ def strip_xheight(strip):
     while top - 1 >= 0 and prof[top - 1] >= thr:
         top -= 1
     return float(bot - top + 1)
+
+
+# ----------------------------------------------------------------- tidy a line
+TIDY_GAP_XH = 1.0       # natural space between words, in letter heights
+TIDY_JITTER = 0.10      # +-this share of variation in each space
+TIDY_SHIFT_XH = 0.5     # no word moves further than this many letter heights
+TIDY_EDGE = 4           # px of blank kept either side of the writing
+TIDY_FALLBACK_XH = 17.0
+
+
+def _paper_colour(strip):
+    """The strip's own background colour: median of the pixels with no ink."""
+    a = np.asarray(strip.convert("RGB"))
+    w = _ink_weights(strip)
+    px = a[w < 0.1] if w is not None else a.reshape(-1, 3)
+    if px.size == 0:
+        px = a.reshape(-1, 3)
+    return tuple(int(v) for v in np.median(px, axis=0))
+
+
+def tidy_line(strip, text, xh=None):
+    """Straighten a generated line and give it natural word spacing.
+
+    The model leaves words 2-3 letter heights apart and lets them drift up and
+    down. The strip is cut into words at the gaps found by `find_word_gaps`,
+    each word is trimmed to its ink, moved vertically onto the line's common
+    baseline (the median of the words' own; a shift is limited to half a letter
+    height, and words too small to measure -- a lone "." -- stay where the line
+    is), and the words are re-joined about one letter height (`xh`, measured from
+    the strip if not given) apart, each space varying +-10% deterministically
+    with the text. A space already tighter than that is never widened. Height
+    and paper colour are kept.
+
+    Returns (strip, info). When the gaps cannot be found the strip is returned
+    unchanged and info["tidied"] is False; info["baseline"] is the row the
+    writing sits on in the returned strip (None for a blank strip).
+    """
+    info = {"tidied": False, "words": 0, "width_before": strip.width,
+            "width_after": strip.width, "max_shift": 0.0, "baseline": None,
+            "spread_before": 0.0, "spread_after": 0.0, "reason": ""}
+    info["baseline"] = strip_baseline(strip)
+    gaps = find_word_gaps(strip, text)
+    if gaps is None:
+        info["reason"] = "word gaps not found"
+        return strip, info
+    img = strip.convert("RGB")
+    w = _ink_weights(img)
+    if w is None:
+        info["reason"] = "blank strip"
+        return strip, info
+    if xh is None:
+        xh = strip_xheight(img) or TIDY_FALLBACK_XH
+    xh = float(xh)
+    H = img.height
+    ink = w > 0.25
+    colink = (w > 0.4).sum(axis=0) >= 2        # as find_word_gaps: specks are not ink
+
+    # Cut into words and trim each to its ink.
+    bounds = [0] + [v for g in gaps for v in g] + [img.width]
+    tw = text.split()
+    words = []
+    for i in range(len(gaps) + 1):
+        xa, xb = bounds[2 * i], bounds[2 * i + 1]
+        cols = np.nonzero(colink[xa:xb])[0]
+        if cols.size == 0:
+            continue
+        xa, xb = xa + int(cols[0]), xa + int(cols[-1]) + 1
+        rows = np.nonzero(ink[:, xa:xb].any(axis=1))[0]
+        crop = img.crop((xa, 0, xb, H))
+        reliable = (xb - xa >= 1.2 * xh and i < len(tw)
+                    and sum(c.isalnum() for c in tw[i]) >= 2)
+        words.append({"img": crop, "x0": xa, "x1": xb, "top": int(rows[0]),
+                      "bot": int(rows[-1]),
+                      "base": strip_baseline(crop) if reliable else None})
+    info["words"] = len(words)
+    if not words:
+        info["reason"] = "no ink"
+        return strip, info
+
+    # A word's own estimate is only trusted if it is near the line's: a capital
+    # with a long crossbar ("The") puts the densest row at the top of the word.
+    measured = [wd["base"] for wd in words if wd["base"] is not None]
+    if measured:
+        mid = float(np.median(measured))
+        for wd in words:
+            if wd["base"] is not None and abs(wd["base"] - mid) > 0.75 * xh:
+                wd["base"] = None
+        measured = [wd["base"] for wd in words if wd["base"] is not None]
+    common = float(np.median(measured)) if measured else (info["baseline"] or 0.0)
+    limit = TIDY_SHIFT_XH * xh
+    for wd in words:
+        if wd["base"] is None:
+            wd["dy"] = 0
+        else:
+            dy = int(round(max(-limit, min(limit, common - wd["base"]))))
+            wd["dy"] = max(-wd["top"], min(H - 1 - wd["bot"], dy))   # never cut ink off
+    after = [wd["base"] + wd["dy"] for wd in words if wd["base"] is not None]
+    info["max_shift"] = float(max(abs(wd["dy"]) for wd in words))
+    info["spread_before"] = round(max(measured) - min(measured), 2) if measured else 0.0
+    info["spread_after"] = round(max(after) - min(after), 2) if after else 0.0
+
+    # Re-join: a natural space, never wider than the one it replaces.
+    rng = random.Random(zlib.crc32(text.encode("utf-8")))
+    xs, x = [], TIDY_EDGE
+    before_gaps, after_gaps = [], []
+    for i, wd in enumerate(words):
+        if i:
+            old = wd["x0"] - words[i - 1]["x1"]
+            target = xh * TIDY_GAP_XH * (1.0 + rng.uniform(-TIDY_JITTER, TIDY_JITTER))
+            gap = int(round(min(old, target)))
+            before_gaps.append(old)
+            after_gaps.append(gap)
+            x += gap
+        xs.append(x)
+        x += wd["x1"] - wd["x0"]
+    W = x + TIDY_EDGE
+    out = Image.new("RGB", (W, H), _paper_colour(img))
+    for wd, xo in zip(words, xs):
+        out.paste(wd["img"], (xo, wd["dy"]))
+    info.update({"tidied": True, "width_after": W, "baseline": common,
+                 "gaps_before": before_gaps, "gaps_after": after_gaps})
+    return out, info
 
 
 def math_size_factor(style_path):
@@ -1444,16 +1586,16 @@ def _check_placeholders(text, math):
                              "it." % (cp - mathdoc.PUA + 1, count))
 
 
-def _wrap_params(content_w, scale, cal):
+def _wrap_params(content_w, scale, cal, ratio=TIDY_DEFAULT_RATIO):
     """(max_chars, slack, output px per character) for wrapping to the page."""
     if cal is None:
         return (max(MIN_CHARS, int(content_w / max(1.0, PX_PER_CHAR * scale))),
                 1.25, PX_PER_CHAR * scale)
-    return (max(MIN_CHARS, int(content_w / max(1.0, cal * WRAP_HEADROOM * scale))),
-            CALIB_SLACK, cal * WRAP_HEADROOM * scale)
+    ppc = cal * ratio * WRAP_HEADROOM * scale
+    return max(MIN_CHARS, int(content_w / max(1.0, ppc))), CALIB_SLACK, ppc
 
 
-def _math_rows(text, kit, content_w, scale, cal):
+def _math_rows(text, kit, content_w, scale, cal, ratio=TIDY_DEFAULT_RATIO):
     """Wrap prose that holds equations into rows.
 
     A row is "" (blank line), a plain string (prose only, as the old path),
@@ -1461,7 +1603,7 @@ def _math_rows(text, kit, content_w, scale, cal):
     ("m", piece, chars). An inline equation counts as its real width in
     characters and is never broken. A display equation breaks the paragraph.
     """
-    max_chars, slack, ppc = _wrap_params(content_w, scale, cal)
+    max_chars, slack, ppc = _wrap_params(content_w, scale, cal, ratio)
     rows = []
 
     def flush(items):
@@ -1505,6 +1647,13 @@ def _math_rows(text, kit, content_w, scale, cal):
     return rows or [""]
 
 
+def _note_tidy(sid, text, tinfo):
+    """Record how much tidying narrowed a good, full-length line (see _tidy_ratio)."""
+    if tinfo.get("tidied") and len(text) >= MIN_CHARS and tinfo["width_before"] > 0:
+        _calib_add(sid + TIDY_SUFFIX, tinfo["width_after"] / tinfo["width_before"],
+                   TIDY_RANGE)
+
+
 def _row_text(row):
     if isinstance(row, str):
         return row
@@ -1513,7 +1662,7 @@ def _row_text(row):
     return ""
 
 
-def _prose_segments(style_path, style_text, words, ins, job, reps):
+def _prose_segments(style_path, style_text, words, ins, job, reps, xh=None):
     """Generate a row's prose ONCE and cut it where equations belong.
 
     `ins` maps "number of prose words before the equation" -> equations.
@@ -1521,7 +1670,8 @@ def _prose_segments(style_path, style_text, words, ins, job, reps):
     baseline row) between the cuts, None where the writing failed;
     gap_widths are the measured word spaces at the cuts (strip px), [] if
     unknown. If the gaps cannot be found, each run between equations is
-    generated on its own instead.
+    generated on its own instead. Every strip is tidied first (see tidy_line), so
+    the cuts are found in evenly spaced, straightened writing.
     """
     n = len(words)
     if n == 0:
@@ -1537,8 +1687,10 @@ def _prose_segments(style_path, style_text, words, ins, job, reps):
         return [None], [], False
     gaps = None
     if rep["ok"]:
+        img, tinfo = tidy_line(img, prose, xh)
+        rep["tidy"] = tinfo
         ext = ink_extent(img) or (0, img.width)
-        base = strip_baseline(img)
+        base = tinfo["baseline"]
         if base is None:
             base = BASE_FRAC * img.height
         start = ext[0] if 0 in ins else 0
@@ -1569,8 +1721,10 @@ def _prose_segments(style_path, style_text, words, ins, job, reps):
         if not rrep["ok"]:
             segs.append(None)
             continue
+        rimg, tinfo = tidy_line(rimg, run, xh)
+        rrep["tidy"] = tinfo
         x0, x1 = ink_extent(rimg) or (0, rimg.width)
-        rb = strip_baseline(rimg)
+        rb = tinfo["baseline"]
         segs.append((rimg.crop((x0, 0, x1, rimg.height)),
                      BASE_FRAC * rimg.height if rb is None else rb))
     return segs, [], False
@@ -1648,13 +1802,16 @@ def render(profile, text, style_path, style_text="", job=None, math=None,
                        max_h=None if page_h is None else page_h - 2 * margin,
                        size_k=math_size_factor(style_path))
 
-    def make_rows(cal):
-        if kit is None:
-            return _wrap_for(text, content_w, scale, cal)
-        return _math_rows(text, kit, content_w, scale, cal)
-
     sid = _style_id(style_path.read_bytes())
+
+    def make_rows(cal):
+        ratio = _tidy_ratio(sid)
+        if kit is None:
+            return _wrap_for(text, content_w, scale, cal, ratio)
+        return _math_rows(text, kit, content_w, scale, cal, ratio)
+
     cal = _calib_get(sid)
+    style_xh = _calib_get(sid + XH_SUFFIX)
     lines = make_rows(cal)
 
     # First render with this style: nothing says how wide it writes (15.5 px/char
@@ -1709,7 +1866,16 @@ def render(profile, text, style_path, style_text="", job=None, math=None,
                 break
             rep["text"] = ln
             reports.append(rep)
-            gen.append({"kind": "strip", "img": img if rep["ok"] else None, "rep": rep})
+            base = None
+            if rep["ok"]:       # the cache keeps the raw strip; tidy at composition
+                img, tinfo = tidy_line(img, ln, style_xh)
+                rep["tidy"] = tinfo
+                _note_tidy(sid, ln, tinfo)
+                base = tinfo["baseline"]
+                if base is None:
+                    base = BASE_FRAC * img.height
+            gen.append({"kind": "strip", "img": img if rep["ok"] else None, "rep": rep,
+                        "base": base})
             last_rep = rep
         else:
             words, ins = [], {}
@@ -1720,8 +1886,11 @@ def render(profile, text, style_path, style_text="", job=None, math=None,
                     ins.setdefault(len(words), []).append(it[1])
             reps = []
             segs, gapw, stop = _prose_segments(style_path, style_text, words, ins,
-                                               job, reps)
+                                               job, reps, style_xh)
             reports.extend(reps)
+            for r in reps:
+                if r.get("tidy"):
+                    _note_tidy(sid, r.get("text", ""), r["tidy"])
             if stop:
                 cancelled = True
                 set_progress(job, stage="cancelled", done=done, total=to_draw)
@@ -1772,8 +1941,9 @@ def render(profile, text, style_path, style_text="", job=None, math=None,
                 h = max(1, int(h * fit))
                 w = content_w
             g["rep"]["scale"] = round(fit, 3)
-            rows.append({"alpha": _strip_alpha(g["img"], w, h, clean=kit is not None),
-                         "slots": 1, "dy": 0, "x": 0})
+            bases.append(g["base"] * scale * fit)
+            rows.append({"alpha": _strip_alpha(g["img"], w, h, clean=True),
+                         "slots": 1, "dy": 0, "x": 0, "base": g["base"] * scale * fit})
         else:
             c = _compose_mixed(g["chunks"], g["sp"], scale, content_w)
             if c is None:
@@ -1787,10 +1957,15 @@ def render(profile, text, style_path, style_text="", job=None, math=None,
             x = max(0, (content_w - c["alpha"].width) // 2) if g["centre"] else 0
             rows.append({"alpha": c["alpha"], "slots": 1, "dy": 0, "x": x,
                          "mixed": c, "centre": g["centre"]})
+    # Every row sits on the same baseline inside its slot: plain rows are shifted
+    # by the difference to the median, mixed rows (below) by the same amount on
+    # top of whatever room their equations need.
     default_asc = float(np.median(bases)) if bases else BASE_FRAC * strip_h
     fixed_lpp = (None if page_h is None
                  else max(1, int((page_h - 2 * margin) // line_h)))
     for r in rows:
+        if r.get("base") is not None:
+            r["dy"] = default_asc - r["base"]
         c = r.get("mixed")
         if c is None:
             continue
@@ -1820,7 +1995,7 @@ def render(profile, text, style_path, style_text="", job=None, math=None,
         if r["centre"]:
             r["x"] = max(0, (content_w - c["alpha"].width) // 2)
         r["slots"] = slots
-        r["dy"] = up_slots * line_h - up
+        r["dy"] = up_slots * line_h - up + default_asc - a0
 
     total_slots = sum(r["slots"] for r in rows) + max(0, len(lines) - len(rows))
     if page_h is None:

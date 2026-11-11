@@ -549,6 +549,8 @@ Each handwriting style has its own natural width. The app used to assume 15.5 px
 
 The app now learns the width of each style image from lines that finished well: the median of the last 12, stored in `data/eruku_cache/calibration.json`. It wraps with that figure. The first render with a new style writes one short probe line to measure it.
 
+**Tidying.** The model leaves words two to three letter heights apart and lets them drift up and down. When a line is placed on the page it is cut into words at the measured gaps, each word is moved onto the line's common baseline, and the words are re-joined about one letter height apart (a gap that was already tighter is left alone). The cached strip stays the model's raw output. Tidied lines are about 83% as wide as raw ones, so the style also records that ratio (`-tidy` entries in the same file) and the wrap uses it. Every row is placed by its baseline, so all lines sit on the same rule, and every row has its paper tone removed so no line shows as a tinted box.
+
 Because sizes are now honest, the default text size went from 34 to 22 (x-height in pixels at 150 dpi). Existing profiles that still had the old default were moved to 22 once.
 
 A line shorter than about 18 characters is written with a few extra words after it, then cropped at the word gap. Short lines on their own often smear or never end.

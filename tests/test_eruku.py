@@ -19,6 +19,12 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 from app import config, eruku, profiles
 
+# Every section below may record calibration (width, letter height, tidy
+# ratio) for its synthetic styles. Keep all of it out of the real store, so
+# running the tests never changes how the user's pages wrap.
+import tempfile as _tempfile
+eruku.CALIB_PATH = Path(_tempfile.mkdtemp(prefix="hw_calib_")) / "calibration.json"
+
 FAILS = []
 OUT = config.DATA_DIR / "_test_out"
 
@@ -523,6 +529,140 @@ def main():
           eruku.find_word_gaps(img, "alpha") == [] and eruku.find_word_gaps(img, "  ") == [])
     check("a blank strip returns None",
           eruku.find_word_gaps(Image.new("RGB", (600, 64), "white"), "a b") is None)
+
+    print("\n6f. Tidying a line (synthetic, no GPU)")
+    BG = (235, 238, 246)                          # a model-style tinted paper
+
+    def block_strip(bottoms, widths, gaps, h=64, bg=BG, height=24, w=1200):
+        """One dark block per word, `height` tall, its foot on bottoms[i]."""
+        img = Image.new("RGB", (w, h), bg)
+        dr = ImageDraw.Draw(img)
+        x = 30
+        for i, wd in enumerate(widths):
+            dr.rectangle([x, bottoms[i] - height, x + wd - 1, bottoms[i] - 1], fill=(20, 20, 40))
+            x += wd + (gaps[i] if i < len(gaps) else 0)
+        return img
+
+    def feet(img):
+        """(x0, x1, foot row) of every column run of ink."""
+        a = np.asarray(img.convert("L")) < 100
+        cols = np.nonzero(a.any(axis=0))[0]
+        runs, start = [], cols[0]
+        for p, q in zip(cols, cols[1:]):
+            if q - p > 1:
+                runs.append((start, p))
+                start = q
+        runs.append((start, cols[-1]))
+        return [(x0, x1, int(np.nonzero(a[:, x0:x1 + 1].any(axis=1))[0][-1]) + 1)
+                for x0, x1 in runs]
+
+    text4 = "alpha bravo charlie delta"
+    src = block_strip([44, 48, 41, 44], [100, 110, 120, 90], [70, 66, 74])
+    out, info = eruku.tidy_line(src, text4)
+    f = feet(out)
+    check("tidy: words found and re-joined", info["tidied"] and info["words"] == 4
+          and len(f) == 4, str(info))
+    check("tidy: words at different heights end up on one baseline",
+          len({r[2] for r in f}) == 1 and f[0][2] == 44, str([r[2] for r in f]))
+    check("tidy: baseline spread reported before and after",
+          info["spread_before"] == 7.0 and info["spread_after"] == 0.0, str(info))
+    check("tidy: largest shift reported", info["max_shift"] == 4.0, str(info["max_shift"]))
+    check("tidy: strip height kept", out.height == src.height)
+    gp = [f[i + 1][0] - f[i][1] - 1 for i in range(3)]
+    check("tidy: gaps tighten to about one letter height (24 +-10%)",
+          all(21 <= g <= 27 for g in gp) and len(set(gp)) > 1, str(gp))
+    check("tidy: narrower overall", info["width_after"] < info["width_before"],
+          "%d -> %d" % (info["width_before"], info["width_after"]))
+    out2, _ = eruku.tidy_line(src, text4)
+    check("tidy: deterministic for the same text", np.array_equal(np.asarray(out), np.asarray(out2)))
+    out3, _ = eruku.tidy_line(src, text4, xh=17)
+    gp3 = [r2[0] - r1[1] - 1 for r1, r2 in zip(feet(out3), feet(out3)[1:])]
+    check("tidy: xh sets the spacing", all(14 <= g <= 20 for g in gp3), str(gp3))
+    snug = block_strip([44, 44, 44, 44], [100, 110, 120, 90], [70, 12, 70])
+    f4 = feet(eruku.tidy_line(snug, text4)[0])
+    check("tidy: a gap already tighter than the target is not widened",
+          f4[2][0] - f4[1][1] - 1 == 12, str(f4))
+    far = block_strip([44, 60, 44, 44], [100, 110, 120, 90], [70, 66, 74])
+    farf = feet(eruku.tidy_line(far, text4)[0])
+    check("tidy: a shift is clamped to half a letter height",
+          farf[1][2] == 60 - 12, str([r[2] for r in farf]))
+    tiny = block_strip([44, 44, 44], [100, 6, 120], [70, 70])
+    ti = eruku.tidy_line(tiny, "alpha . charlie")
+    check("tidy: a word too small to measure stays on the line",
+          ti[1]["tidied"] and feet(ti[0])[1][2] == 44, str(feet(ti[0])))
+    solo, sinfo = eruku.tidy_line(block_strip([44], [200], []), "alpha")
+    check("tidy: a single word is only trimmed",
+          sinfo["tidied"] and sinfo["words"] == 1 and solo.width == 200 + 2 * eruku.TIDY_EDGE,
+          str(sinfo))
+
+    real_gaps = eruku.find_word_gaps
+    eruku.find_word_gaps = lambda strip, text: None
+    try:
+        same, ninfo = eruku.tidy_line(src, text4)
+    finally:
+        eruku.find_word_gaps = real_gaps
+    check("tidy: no gaps found leaves the strip unchanged",
+          same is src and not ninfo["tidied"] and ninfo["reason"], str(ninfo))
+    check("tidy: paper colour kept", out.getpixel((2, 2)) == BG
+          and out.getpixel((out.width - 2, 60)) == BG, str(out.getpixel((2, 2))))
+    al = eruku._strip_alpha(out, out.width, out.height, clean=True)
+    a_np = np.asarray(al)
+    bgpx = (np.asarray(out) == np.array(BG)).all(axis=2)
+    check("clean alpha is zero on the background", int(a_np[bgpx].max()) == 0,
+          str(int(a_np[bgpx].max())))
+    check("clean alpha keeps the ink", int(a_np.max()) == 255)
+
+    print("\n6g. Pages: one clean row per line, on the same baseline")
+    tmpd = Path(tempfile.mkdtemp(dir=str(OUT)))
+    old_calib, old_gen = eruku.CALIB_PATH, eruku.generate_line
+    eruku.CALIB_PATH = tmpd / "calibration.json"
+    sty = tmpd / "style.png"
+    Image.new("RGB", (400, 90), (250, 250, 250)).save(sty)
+    tall = {"n": 0}
+
+    def fake_line(style_path, gen_text, style_text="", use_cache=True, job=None, carrier=True):
+        tall["n"] += 1
+        words = gen_text.split()
+        k = tall["n"]
+        bots = [44 + (k * 3) % 7 + (i * 5 + k) % 3 for i in range(len(words))]   # each row sits differently
+        wds = [len(x) * 20 for x in words]
+        img = block_strip(bots, wds, [66] * len(words), w=60 + sum(wds) + 66 * len(words))
+        return img, {"ok": True, "stopped": None, "seconds": 0.0, "cached": False,
+                     "width": img.width, "carrier": False}
+
+    eruku.generate_line = fake_line
+    try:
+        prof = {"settings": {"ink": "#000000", "paper": "plain", "page": "a4", "x_height": 22}}
+        r = eruku.render(prof, "alpha bravo charlie delta echo foxtrot golf hotel india "
+                               "juliet kilo lima mike november oscar papa quebec romeo "
+                               "sierra tango uniform victor whiskey xray yankee", sty, math=None)
+        pg = np.asarray(r["pages"][0].convert("RGB"))
+        paper = pg[0, 0]
+        off = (pg != paper).any(axis=2)
+        check("page: every row was tidied", all(rep["tidy"]["tidied"] for rep in r["reports"]),
+              str([rep["tidy"]["reason"] for rep in r["reports"]]))
+        ink = (np.asarray(r["pages"][0].convert("L")) < 128)
+        ys = np.nonzero(ink.any(axis=1))[0]
+        bands, s0 = [], ys[0]
+        for p, q in zip(ys, ys[1:]):
+            if q - p > 4:
+                bands.append((s0, p))
+                s0 = q
+        bands.append((s0, ys[-1]))
+        feet_y = [b[1] for b in bands]
+        gaps_y = [b - a for a, b in zip(feet_y, feet_y[1:])]
+        check("page: several rows, evenly pitched on their baselines",
+              len(bands) >= 2 and max(gaps_y) - min(gaps_y) <= 2,
+              "feet %s pitch %s" % (feet_y, gaps_y))
+        near = np.asarray(Image.fromarray(off.astype(np.uint8) * 255).filter(
+            ImageFilter.MaxFilter(9))) > 0            # ink and 4 px round it
+        far = pg[~near]
+        check("page: away from the ink every pixel is the paper colour (no tinted boxes)",
+              far.size > 0 and bool((far == paper).all()),
+              "%d pixels differ" % int((far != paper).any(axis=1).sum()))
+    finally:
+        eruku.CALIB_PATH, eruku.generate_line = old_calib, old_gen
+        shutil.rmtree(tmpd, ignore_errors=True)
 
     print("\n7. Status reporting")
     st = eruku.status()

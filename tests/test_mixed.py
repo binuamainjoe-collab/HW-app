@@ -119,6 +119,8 @@ def main():
     prof["settings"].update({"ink": "#000000", "paper": "plain", "page": "a4",
                              "x_height": 22})
     saved = (eruku.generate_line, eruku.find_word_gaps, eruku._calib_get)
+    saved_path = eruku.CALIB_PATH           # tidy ratios are recorded: not in the real store
+    eruku.CALIB_PATH = out / "_throwaway_calibration.json"
     eruku.generate_line = fake_generate_line
     eruku.find_word_gaps = counting_gaps
     # Width is pinned so no probe runs; letter height reads the same store
@@ -129,6 +131,8 @@ def main():
         race_test()
     finally:
         eruku.generate_line, eruku.find_word_gaps, eruku._calib_get = saved
+        eruku.CALIB_PATH = saved_path
+        (out / "_throwaway_calibration.json").unlink(missing_ok=True)
         profiles.delete(prof["id"])
         style.unlink(missing_ok=True)
     check("throwaway profile removed", not profiles.profile_dir(prof["id"]).exists())
@@ -210,15 +214,15 @@ def run(prof, style):
     ew = r["math"][0]["width"] - 2 * eruku.MATH_PAD
     check("start: equation is the first thing on the row",
           abs((rs[0][1] - rs[0][0]) - ew) <= 3 and len(rs) == 4, rs)
-    check("start: generated without it, no cut needed",
-          CALLS == ["is the root"] and GAP_CALLS == [], (CALLS, GAP_CALLS))
+    check("start: generated without it, no cut needed (only the tidy pass looks)",
+          CALLS == ["is the root"] and GAP_CALLS == CALLS, (CALLS, GAP_CALLS))
     r = go("it is the root %s" % P[0], m)
     pg = r["pages"][0]
     rs = runs(pg, *bands(pg)[0])
     check("end: equation is the last thing on the row",
           abs((rs[-1][1] - rs[-1][0]) - ew) <= 3 and len(rs) == 5, rs)
-    check("end: no cut needed", CALLS == ["it is the root"] and GAP_CALLS == [],
-          (CALLS, GAP_CALLS))
+    check("end: no cut needed (only the tidy pass looks)",
+          CALLS == ["it is the root"] and GAP_CALLS == CALLS, (CALLS, GAP_CALLS))
 
     print("5. Fallback when the word gaps cannot be found")
     reset()
@@ -276,7 +280,8 @@ def run(prof, style):
 
     print("9. A tall inline equation makes a taller row; nothing overlaps")
     tall = [eq("T", 100, 220)]
-    r = go("the root %s and its twin. And then another sentence follows here." % P[0], tall)
+    r = go("the root %s and its twin. And then another sentence follows here, and then "
+           "yet another one comes along after that." % P[0], tall)
     pg = r["pages"][0]
     bs = bands(pg)
     check("tall row first, then the next lines, none touching",
@@ -355,8 +360,8 @@ def run(prof, style):
     rs = runs(pg, *bands(pg)[0])
     check("error entry kept in the result", len(r["math"]) == 1 and "error" in r["math"][0],
           r["math"])
-    check("a marker is drawn between 'root' and 'and' (the long line wraps after 'its')",
-          len(rs) == 6 and abs((rs[1][1] - rs[1][0]) - 114) <= 3
+    check("a marker is drawn between 'root' and 'and' (the whole line now fits on one row)",
+          len(rs) == 7 and abs((rs[1][1] - rs[1][0]) - 114) <= 3
           and abs((rs[4][1] - rs[4][0]) - 86) <= 3 and rs[3][1] - rs[2][0] > 100, rs)
 
 
