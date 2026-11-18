@@ -1,0 +1,1 @@
+{"excludes": [".venv", "data", "web/vendor", "graphify-out", ".omc", "__pycache__", "sweep_calibrate.py", "*.png"]}

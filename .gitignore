@@ -9,3 +9,8 @@ data/_test_profile_id
 .env
 *.log
 .omc/
+
+# graphify: keep the graph, drop machine-local and cache files
+graphify-out/cache/
+graphify-out/.graphify_python
+graphify-out/.graphify_root

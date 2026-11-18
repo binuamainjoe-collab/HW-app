@@ -1,0 +1,230 @@
+{
+  ".claude/launch.json": {
+    "mtime": 1787153453.5993092,
+    "seen": 1794961057.4916394,
+    "ast_hash": "cea16a826aae9e58b0e4be4584077268",
+    "semantic_hash": "cea16a826aae9e58b0e4be4584077268"
+  },
+  "app/__init__.py": {
+    "mtime": 1787156930.5821598,
+    "seen": 1794961057.4916437,
+    "ast_hash": "9f6bdca6936d6d935f3398378a07e3e0",
+    "semantic_hash": "9f6bdca6936d6d935f3398378a07e3e0"
+  },
+  "app/config.py": {
+    "mtime": 1787074245.4208374,
+    "seen": 1794961057.4916453,
+    "ast_hash": "caef20d7ace97d7bd4ecd63a34890bb8",
+    "semantic_hash": "caef20d7ace97d7bd4ecd63a34890bb8"
+  },
+  "app/docimport.py": {
+    "mtime": 1794354082.4246042,
+    "seen": 1794961057.4916468,
+    "ast_hash": "aaaf7234b5d2eee26fdd7b318cafb24c",
+    "semantic_hash": "aaaf7234b5d2eee26fdd7b318cafb24c"
+  },
+  "app/eruku.py": {
+    "mtime": 1794412811.3821397,
+    "seen": 1794961057.4916475,
+    "ast_hash": "1f2237f03124f7077ede5fff2dddf149",
+    "semantic_hash": "1f2237f03124f7077ede5fff2dddf149"
+  },
+  "app/fonts.py": {
+    "mtime": 1787485060.7815084,
+    "seen": 1794961057.4916482,
+    "ast_hash": "7f8749950bd63d0758ca9209ecc1b396",
+    "semantic_hash": "7f8749950bd63d0758ca9209ecc1b396"
+  },
+  "app/glyphs.py": {
+    "mtime": 1787074416.4308927,
+    "seen": 1794961057.4916494,
+    "ast_hash": "e1e25bf2e6a97ea4837e9a4e8d2d4df9",
+    "semantic_hash": "e1e25bf2e6a97ea4837e9a4e8d2d4df9"
+  },
+  "app/main.py": {
+    "mtime": 1794412819.0454218,
+    "seen": 1794961057.4916499,
+    "ast_hash": "51ad83c22974d47cb6d0d7898d9205cc",
+    "semantic_hash": "51ad83c22974d47cb6d0d7898d9205cc"
+  },
+  "app/mathcomposite.py": {
+    "mtime": 1794372206.9105806,
+    "seen": 1794961057.4916506,
+    "ast_hash": "a06397d30da1a4b6b331073cb849ef7b",
+    "semantic_hash": "a06397d30da1a4b6b331073cb849ef7b"
+  },
+  "app/mathdoc.py": {
+    "mtime": 1794372223.857696,
+    "seen": 1794961057.491651,
+    "ast_hash": "9e6eeab7e2415ee4bfaf5d9edc4d07e9",
+    "semantic_hash": "9e6eeab7e2415ee4bfaf5d9edc4d07e9"
+  },
+  "app/mathlayout.py": {
+    "mtime": 1787518631.50544,
+    "seen": 1794961057.4916518,
+    "ast_hash": "a27f26538ee3b81e881e460bcbba0a58",
+    "semantic_hash": "a27f26538ee3b81e881e460bcbba0a58"
+  },
+  "app/mathscan.py": {
+    "mtime": 1794355062.451471,
+    "seen": 1794961057.4916527,
+    "ast_hash": "6134f94a14c0548f7a1cf651dbfa3265",
+    "semantic_hash": "6134f94a14c0548f7a1cf651dbfa3265"
+  },
+  "app/mathtex.py": {
+    "mtime": 1787518508.0134459,
+    "seen": 1794961057.4916534,
+    "ast_hash": "9fcf488794f33be28ca2d9241bbbed8e",
+    "semantic_hash": "9fcf488794f33be28ca2d9241bbbed8e"
+  },
+  "app/profiles.py": {
+    "mtime": 1794371930.2642884,
+    "seen": 1794961057.4916542,
+    "ast_hash": "a2cf73a7dd2219c49bde263b5fbb1ccb",
+    "semantic_hash": "a2cf73a7dd2219c49bde263b5fbb1ccb"
+  },
+  "app/render.py": {
+    "mtime": 1794370735.4739127,
+    "seen": 1794961057.4916546,
+    "ast_hash": "63319b57ae16aec5ea22f9f6d7545b07",
+    "semantic_hash": "63319b57ae16aec5ea22f9f6d7545b07"
+  },
+  "app/sheet.py": {
+    "mtime": 1794354082.4236047,
+    "seen": 1794961057.4916553,
+    "ast_hash": "8aa3d8ad226dec08287a593a6d27a5ff",
+    "semantic_hash": "8aa3d8ad226dec08287a593a6d27a5ff"
+  },
+  "docs/arena-grid/grid.py": {
+    "mtime": 1794407786.7964027,
+    "seen": 1794961057.4916563,
+    "ast_hash": "12725a57f2b02091600e3d4414195f32",
+    "semantic_hash": "12725a57f2b02091600e3d4414195f32"
+  },
+  "docs/arena-grid/metrics.json": {
+    "mtime": 1794407786.8245094,
+    "seen": 1794961057.4916568,
+    "ast_hash": "48f91fb513256074d363de9b5442a63c",
+    "semantic_hash": "48f91fb513256074d363de9b5442a63c"
+  },
+  "run.py": {
+    "mtime": 1787075065.8321984,
+    "seen": 1794961057.4916575,
+    "ast_hash": "3908f65c8641ec1d7ea9483df0c5c974",
+    "semantic_hash": "3908f65c8641ec1d7ea9483df0c5c974"
+  },
+  "tests/e2e_mixed.py": {
+    "mtime": 1794411275.2450216,
+    "seen": 1794961057.491658,
+    "ast_hash": "3e739819d51f488d9731724818861831",
+    "semantic_hash": "3e739819d51f488d9731724818861831"
+  },
+  "tests/fixtures/katex_layouts.json": {
+    "mtime": 1794354739.3940947,
+    "seen": 1794961057.4916587,
+    "ast_hash": "66ec352328c5670351282833a3675d3e",
+    "semantic_hash": "66ec352328c5670351282833a3675d3e"
+  },
+  "tests/likeness_probe.py": {
+    "mtime": 1794834938.555736,
+    "seen": 1794961057.4916594,
+    "ast_hash": "0fe91427aab209e5d0a0af24ca009d39",
+    "semantic_hash": "0fe91427aab209e5d0a0af24ca009d39"
+  },
+  "tests/test_api.py": {
+    "mtime": 1787075308.4143353,
+    "seen": 1794961057.4916604,
+    "ast_hash": "5a72873d3644dc1ef2050230a23ef49a",
+    "semantic_hash": "5a72873d3644dc1ef2050230a23ef49a"
+  },
+  "tests/test_eruku.py": {
+    "mtime": 1794413017.9545684,
+    "seen": 1794961057.491661,
+    "ast_hash": "b787b9fcee42a81ae3c3b1670b5ce368",
+    "semantic_hash": "b787b9fcee42a81ae3c3b1670b5ce368"
+  },
+  "tests/test_features.py": {
+    "mtime": 1794371305.3002083,
+    "seen": 1794961057.4916618,
+    "ast_hash": "b13e9cd896899218204db96a70d6f178",
+    "semantic_hash": "b13e9cd896899218204db96a70d6f178"
+  },
+  "tests/test_math.py": {
+    "mtime": 1788024334.9433486,
+    "seen": 1794961057.4916623,
+    "ast_hash": "fb36d3dd53f6c71d6a6624625490485a",
+    "semantic_hash": "fb36d3dd53f6c71d6a6624625490485a"
+  },
+  "tests/test_mathrender.py": {
+    "mtime": 1794355346.5276058,
+    "seen": 1794961057.4916632,
+    "ast_hash": "9bbd12b5cb582d257cd61c1d5bcfb128",
+    "semantic_hash": "9bbd12b5cb582d257cd61c1d5bcfb128"
+  },
+  "tests/test_mixed.py": {
+    "mtime": 1794413002.5453217,
+    "seen": 1794961057.491664,
+    "ast_hash": "e19f1c57a6823eb7b133e50203fcc06d",
+    "semantic_hash": "e19f1c57a6823eb7b133e50203fcc06d"
+  },
+  "tests/test_pipeline.py": {
+    "mtime": 1794370779.8751037,
+    "seen": 1794961057.4916644,
+    "ast_hash": "4052999a30aaf55f61846b9763d0d707",
+    "semantic_hash": "4052999a30aaf55f61846b9763d0d707"
+  },
+  "tests/test_safety.py": {
+    "mtime": 1794354349.6367006,
+    "seen": 1794961057.4916651,
+    "ast_hash": "2a2df433b20fe101c0956a57fa6b6e31",
+    "semantic_hash": "2a2df433b20fe101c0956a57fa6b6e31"
+  },
+  "web/app.js": {
+    "mtime": 1794412840.9722526,
+    "seen": 1794961057.4916658,
+    "ast_hash": "ad4ca5d71068566d673055103ef17439",
+    "semantic_hash": "ad4ca5d71068566d673055103ef17439"
+  },
+  "web/katexglyphs.js": {
+    "mtime": 1788024443.1406858,
+    "seen": 1794961057.4916663,
+    "ast_hash": "c8a86f4ec1fc0c5a46d1786fcb51ebcd",
+    "semantic_hash": "c8a86f4ec1fc0c5a46d1786fcb51ebcd"
+  },
+  ".claude/skills/hw-check/SKILL.md": {
+    "mtime": 1794354395.3741417,
+    "seen": 1794961057.4916673,
+    "ast_hash": "f15f3d4cdee711f3606598d83c76ec6d",
+    "semantic_hash": "f15f3d4cdee711f3606598d83c76ec6d"
+  },
+  "README.md": {
+    "mtime": 1794412847.8305745,
+    "seen": 1794961057.491668,
+    "ast_hash": "1703b288ae1ea0705f90ffd8da445015",
+    "semantic_hash": "1703b288ae1ea0705f90ffd8da445015"
+  },
+  "docs/AUDIT-2026-11-16.md": {
+    "mtime": 1794834939.622029,
+    "seen": 1794961057.4916685,
+    "ast_hash": "92ceb064f4c8db6240ffe2b198cdeb75",
+    "semantic_hash": "92ceb064f4c8db6240ffe2b198cdeb75"
+  },
+  "docs/arena-grid/DECISION.md": {
+    "mtime": 1794407809.9290156,
+    "seen": 1794961057.4916692,
+    "ast_hash": "be9a9259fcb91d8eb7af7ccb39693970",
+    "semantic_hash": "be9a9259fcb91d8eb7af7ccb39693970"
+  },
+  "requirements.txt": {
+    "mtime": 1787485452.3324804,
+    "seen": 1794961057.4916701,
+    "ast_hash": "4f578b90663145b0417ed84214d25393",
+    "semantic_hash": "4f578b90663145b0417ed84214d25393"
+  },
+  "web/index.html": {
+    "mtime": 1794370735.4930842,
+    "seen": 1794961057.4916708,
+    "ast_hash": "45198bd5647750f1d1243ac82f52eb4f",
+    "semantic_hash": "45198bd5647750f1d1243ac82f52eb4f"
+  }
+}
