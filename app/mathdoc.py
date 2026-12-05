@@ -53,14 +53,14 @@ def prepare(text, bank, unit, size_ratio=2.15):
     """
     segments = mathscan.find_segments(text)
     if not segments:
-        return text, bank, []
+        return mathscan.unescape_dollars(text), bank, []
 
     mb = MathBank(bank, unit)
     out, last, used, reports = [], 0, 0, []
     size = max(14.0, unit * size_ratio)
 
     for seg in segments[:MAX_SEGMENTS]:
-        out.append(text[last:seg["start"]])
+        out.append(mathscan.unescape_dollars(text[last:seg["start"]]))
         try:
             mask, baseline, rep = mathlayout.render_latex(
                 seg["latex"], size=size if seg["display"] else size * 0.82,
@@ -80,7 +80,7 @@ def prepare(text, bank, unit, size_ratio=2.15):
                         "unsupported": rep["unsupported"]})
         last = seg["end"]
 
-    out.append(text[last:])
+    out.append(mathscan.unescape_dollars(text[last:]))
     joined = "".join(out)
     # A display equation on its own line can leave doubled blank lines behind.
     while "\n\n\n" in joined:

@@ -22,8 +22,23 @@ SEGMENT_PATTERNS = [
     ("display", re.compile(r"\$\$(.+?)\$\$", re.DOTALL), 4),
     ("display", re.compile(r"\\\[(.+?)\\\]", re.DOTALL), 0),
     ("inline", re.compile(r"\\\((.+?)\\\)", re.DOTALL), 0),
-    ("inline", re.compile(r"(?<!\$)\$(?!\$)(.+?)(?<!\$)\$(?!\$)", re.DOTALL), 2),
+    # Inline $...$ follows the TeX/pandoc rule so prices are not read as maths:
+    # the opening $ is not escaped and has no space after it, the closing $ has
+    # no space before it and no digit after it. "costs $5 and $10" therefore
+    # has no maths: the second $ follows a space.
+    # The body may not contain a bare $, so "$5 ... $x$" pairs the second and
+    # third dollar, not the first and third.
+    ("inline", re.compile(r"(?<![$\\])\$(?![$\s])((?:\\.|[^$\\])+?)(?<![$\s\\])\$(?![$\d])",
+                          re.DOTALL), 2),
 ]
+
+# A $ that is part of a price ("$5", "$1,200.50"), not a half-copied formula.
+PRICE_DOLLAR = re.compile(r"(?<![\\$])\$(?=\d[\d,]*(?:\.\d+)?(?![\w^_{}\\+\-*/=]))")
+
+
+def unescape_dollars(prose):
+    """Turn \\$ in plain text into $ -- the writer meant a dollar sign."""
+    return (prose or "").replace("\\$", "$")
 
 # A bare environment pasted without $$ around it is still maths.
 BARE_ENV = re.compile(r"\\begin\{(\w+\*?)\}(.+?)\\end\{\1\}", re.DOTALL)
@@ -178,12 +193,17 @@ def scan(text, bank=None, validate=True):
                 pass
         detail.append(entry)
 
-    # A lone $ usually means a formula was only half-copied. Each segment must
-    # be credited with the dollars its own delimiters used -- counting two for
-    # every segment reported perfectly good documents as broken, because
-    # display maths spends four.
-    stray = (len(re.findall(r"(?<!\\)\$", text or ""))
-             - sum(s.get("dollars", 0) for s in segments))
+    # A lone $ usually means a formula was only half-copied. Only the text
+    # outside the found segments is checked, so the dollars a segment's own
+    # delimiters use (display maths spends four) are never counted. Prices
+    # such as "$5" are not a cut-off formula either.
+    rest, last = [], 0
+    for s in segments:
+        rest.append((text or "")[last:s["start"]])
+        last = s["end"]
+    rest.append((text or "")[last:])
+    rest = " ".join(rest)               # the space keeps neighbours from fusing
+    stray = (len(re.findall(r"(?<!\\)\$", rest)) - len(PRICE_DOLLAR.findall(rest)))
     if stray > 0:
         problems.append({"kind": "stray_dollar", "where": "in the text",
                          "detail": "%d unmatched '$' — a formula may be cut off." % stray,

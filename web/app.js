@@ -613,6 +613,8 @@ async function prepareGenerateMaths(raw) {
   // for an equation.
   const clean = String(raw || "").replace(/[\uE000-\uF8FF]/g, "");
   const out = { text: clean, math: [], items: [], problems: [] };
+  // \$ in plain text means a dollar sign; the backslash is not written.
+  const unescapeDollars = (s) => s.replace(/\\\$/g, "$");
   if (clean.indexOf("$") < 0 && clean.indexOf("\\") < 0) return out;
   if (typeof katex === "undefined" || typeof extractKatexGlyphs === "undefined") {
     throw new Error("The equation checker has not loaded. Reload the page and try again.");
@@ -635,7 +637,7 @@ async function prepareGenerateMaths(raw) {
   const parts = [];
   let last = 0;
   for (const sg of segs) {
-    parts.push(cps.slice(last, sg.start).join(""));
+    parts.push(unescapeDollars(cps.slice(last, sg.start).join("")));
     const item = { latex: sg.latex, display: !!sg.display, ok: false, detail: "" };
     const v = katexCheck(sg.latex, sg.display);
     if (!v.ok) {
@@ -654,7 +656,7 @@ async function prepareGenerateMaths(raw) {
     out.items.push(item);
     last = sg.end;
   }
-  parts.push(cps.slice(last).join(""));
+  parts.push(unescapeDollars(cps.slice(last).join("")));
   out.text = parts.join("");
   return out;
 }
