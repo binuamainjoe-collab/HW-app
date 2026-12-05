@@ -227,6 +227,25 @@ def main():
     plain = mathscan.scan("There is no mathematics in this sentence at all.")
     check("plain prose reports no maths", plain["count"] == 0 and plain["ok"])
 
+    # B1: prices must not be read as maths.
+    price = mathscan.scan("It costs $5 and $10 today.")
+    check("two prices are not an equation", price["count"] == 0 and price["ok"],
+          str(price["segments"]) + str(price["problems"]))
+    price3 = mathscan.scan("Tickets are $5, $20 or $1,200.50 each.")
+    check("three prices are not an equation", price3["count"] == 0 and price3["ok"],
+          str(price3["segments"]) + str(price3["problems"]))
+    esc = mathscan.scan(r"Pay \$5 and \$10 now.")
+    check("escaped dollars are not delimiters", esc["count"] == 0 and esc["ok"],
+          str(esc["segments"]) + str(esc["problems"]))
+    check("unescape turns \\$ into $",
+          mathscan.unescape_dollars(r"Pay \$5") == "Pay $5")
+    mixed = mathscan.scan("A $5 ticket, where $x+1$ is the count.")
+    check("a price beside real maths leaves the maths found",
+          [s["latex"] for s in mixed["segments"]] == ["x+1"], str(mixed["segments"]))
+    cut = mathscan.scan(r"Half a formula $\frac{a}{b and nothing more")
+    check("a cut-off formula is still warned about",
+          any(p["kind"] == "stray_dollar" for p in cut["problems"]), str(cut["problems"]))
+
     katex_composite()
 
     print("\n%s  (%d failed)" % ("ALL PASSED" if not FAILS else "FAILURES: " + ", ".join(FAILS),
